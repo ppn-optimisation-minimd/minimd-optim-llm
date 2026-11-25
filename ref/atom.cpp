@@ -71,7 +71,10 @@ Atom::~Atom()
 void Atom::growarray()
 {
   int nold = nmax;
-  nmax += DELTA;
+  // Croissance geometrique (x1,5, au moins DELTA) : chaque agrandissement
+  // realloue et recopie tous les tableaux, donc un pas fixe de DELTA atomes
+  // coutait un temps quadratique en nombre d'atomes (200 recopies pour 4 M).
+  nmax += (nmax / 2 > DELTA) ? nmax / 2 : DELTA;
   x = (MMD_float*) realloc_2d_MMD_float_array(x, nmax, PAD, PAD * nold);
   v = (MMD_float*) realloc_2d_MMD_float_array(v, nmax, PAD, PAD * nold);
   f = (MMD_float*) realloc_2d_MMD_float_array(f, nmax, PAD, PAD * nold);
