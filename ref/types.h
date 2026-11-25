@@ -97,4 +97,29 @@ typedef int MMD_bigint;
 #ifndef RESTRICT
 #define RESTRICT
 #endif
+
+// Demande au noyau Linux de placer un grand tableau sur des "grandes pages"
+// de 2 Mo au lieu de pages de 4 Ko (sans effet ailleurs, ou si le système les
+// a désactivées). Le processeur garde en cache un nombre limité de
+// traductions d'adresses (TLB) : avec des pages 512 fois plus grandes, les
+// accès dispersés aux atomes voisins en manquent beaucoup moins, et le
+// premier parcours du tableau provoque 512 fois moins de défauts de page.
+#include <stddef.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+static inline void advise_huge_pages(void* array, size_t bytes)
+{
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+  const size_t page = 4096;
+  const size_t first = ((size_t) array + page - 1) & ~(page - 1);   // première page entière
+  const size_t last = ((size_t) array + bytes) & ~(page - 1);       // fin de la dernière page entière
+
+  if(last > first) madvise((void*) first, last - first, MADV_HUGEPAGE);
+
+#else
+  (void) array;
+  (void) bytes;
+#endif
+}
 #endif

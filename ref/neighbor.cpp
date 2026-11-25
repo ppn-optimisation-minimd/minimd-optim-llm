@@ -223,6 +223,10 @@ void Neighbor::sort_into_bins(Atom &atom)
     bin_x = (MMD_float*) malloc((bin_nmax + 4) * sizeof(MMD_float));
     bin_y = (MMD_float*) malloc((bin_nmax + 4) * sizeof(MMD_float));
     bin_z = (MMD_float*) malloc((bin_nmax + 4) * sizeof(MMD_float));
+    advise_huge_pages(bin_atom, (bin_nmax + 4) * sizeof(int));
+    advise_huge_pages(bin_x, (bin_nmax + 4) * sizeof(MMD_float));
+    advise_huge_pages(bin_y, (bin_nmax + 4) * sizeof(MMD_float));
+    advise_huge_pages(bin_z, (bin_nmax + 4) * sizeof(MMD_float));
   }
 
   int s = 0;
@@ -283,6 +287,7 @@ void Neighbor::build(Atom &atom)
     numneigh = (int*) malloc(nmax * sizeof(int));
     neighbors = (int*) malloc(neighbors_bytes);
 #endif
+    advise_huge_pages(neighbors, neighbors_bytes);
   }
 
   #pragma omp barrier
@@ -409,6 +414,7 @@ void Neighbor::build(Atom &atom)
   		free(neighbors);
         neighbors = (int*) malloc(neighbors_bytes);
 #endif
+        advise_huge_pages(neighbors, neighbors_bytes);
       }
       #pragma omp barrier
     }

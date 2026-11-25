@@ -297,6 +297,8 @@ MMD_float* Atom::create_2d_MMD_float_array(int n1, int n2)
 
   if(raw == NULL) return NULL;
 
+  advise_huge_pages(raw, bytes + align + sizeof(void*));
+
   char* const aligned = raw + sizeof(void*) + (align - ((size_t)(raw + sizeof(void*)) & (align - 1))) % align;
   ((void**) aligned)[-1] = raw;
   return (MMD_float*) aligned;
