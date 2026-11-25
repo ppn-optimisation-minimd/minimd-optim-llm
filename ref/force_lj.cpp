@@ -69,46 +69,66 @@ void ForceLJ::setup()
 }
 
 
+// Vrai si toutes les paires de types ont les mêmes paramètres (rayon de
+// coupure, sigma^6, epsilon). C'est toujours le cas quand les paramètres
+// viennent du fichier d'entrée : ljs.cpp donne la même valeur à chaque case.
+// Les noyaux peuvent alors sortir ces constantes de la boucle interne et se
+// passer du tableau des types.
+bool ForceLJ::uniform_parameters() const
+{
+#ifdef LJ_FORCE_PER_TYPE_PATH
+  return false;   // option de test : force le chemin général (paramètres lus par paire de types)
+#else
+  for(int i = 1; i < ntypes * ntypes; i++)
+    if(cutforcesq[i] != cutforcesq[0] || sigma6[i] != sigma6[0] || epsilon[i] != epsilon[0])
+      return false;
+
+  return true;
+#endif
+}
+
 void ForceLJ::compute(Atom &atom, Neighbor &neighbor, Comm &comm, int me)
 {
   eng_vdwl = 0;
   virial = 0;
 
-  if(evflag) {
-    if(use_oldcompute)
-      return compute_original<1>(atom, neighbor, me);
+  if(use_oldcompute) {
+    if(evflag) return compute_original<1>(atom, neighbor, me);
+    else       return compute_original<0>(atom, neighbor, me);
+  }
 
-    if(neighbor.halfneigh) {
-      if(neighbor.ghost_newton) {
-        if(threads->omp_num_threads > 1)
-          return compute_halfneigh_threaded<1, 1>(atom, neighbor, me);
-        else
-          return compute_halfneigh<1, 1>(atom, neighbor, me);
+  const bool uniform = uniform_parameters();
+
+  if(neighbor.halfneigh) {
+    if(threads->omp_num_threads > 1) {
+      if(evflag) {
+        if(neighbor.ghost_newton) return compute_halfneigh_threaded<1, 1>(atom, neighbor, me);
+        else                      return compute_halfneigh_threaded<1, 0>(atom, neighbor, me);
       } else {
-        if(threads->omp_num_threads > 1)
-          return compute_halfneigh_threaded<1, 0>(atom, neighbor, me);
-        else
-          return compute_halfneigh<1, 0>(atom, neighbor, me);
+        if(neighbor.ghost_newton) return compute_halfneigh_threaded<0, 1>(atom, neighbor, me);
+        else                      return compute_halfneigh_threaded<0, 0>(atom, neighbor, me);
       }
-    } else return compute_fullneigh<1>(atom, neighbor, me);
+    }
+
+    // un seul thread : le noyau est instancié pour chaque combinaison
+    // (énergie/viriel, Newton sur les fantômes, paramètres uniformes)
+    switch((evflag ? 4 : 0) + (neighbor.ghost_newton ? 2 : 0) + (uniform ? 1 : 0)) {
+      case 0: return compute_halfneigh<0, 0, 0>(atom, neighbor, me);
+      case 1: return compute_halfneigh<0, 0, 1>(atom, neighbor, me);
+      case 2: return compute_halfneigh<0, 1, 0>(atom, neighbor, me);
+      case 3: return compute_halfneigh<0, 1, 1>(atom, neighbor, me);
+      case 4: return compute_halfneigh<1, 0, 0>(atom, neighbor, me);
+      case 5: return compute_halfneigh<1, 0, 1>(atom, neighbor, me);
+      case 6: return compute_halfneigh<1, 1, 0>(atom, neighbor, me);
+      default: return compute_halfneigh<1, 1, 1>(atom, neighbor, me);
+    }
   } else {
-    if(use_oldcompute)
-      return compute_original<0>(atom, neighbor, me);
-
-    if(neighbor.halfneigh) {
-      if(neighbor.ghost_newton) {
-        if(threads->omp_num_threads > 1)
-          return compute_halfneigh_threaded<0, 1>(atom, neighbor, me);
-        else
-          return compute_halfneigh<0, 1>(atom, neighbor, me);
-      } else {
-        if(threads->omp_num_threads > 1)
-          return compute_halfneigh_threaded<0, 0>(atom, neighbor, me);
-        else
-          return compute_halfneigh<0, 0>(atom, neighbor, me);
-      }
-    } else return compute_fullneigh<0>(atom, neighbor, me);
-
+    switch((evflag ? 2 : 0) + (uniform ? 1 : 0)) {
+      case 0: return compute_fullneigh<0, 0>(atom, neighbor, me);
+      case 1: return compute_fullneigh<0, 1>(atom, neighbor, me);
+      case 2: return compute_fullneigh<1, 0>(atom, neighbor, me);
+      default: return compute_fullneigh<1, 1>(atom, neighbor, me);
+    }
   }
 }
 
@@ -179,10 +199,18 @@ void ForceLJ::compute_original(Atom &atom, Neighbor &neighbor, int me)
 //optimised version of compute
 //  -MPI only
 //  -use temporary variable for summing up fi
-//  -enables vectorization by:
-//     -getting rid of 2d pointers
-//     -use pragma simd to force vectorization of inner loop
-template<int EVFLAG, int GHOST_NEWTON>
+//  -boucle interne vectorisée et sans branchement ("#pragma omp simd") :
+//     le test "rsq < rayon de coupure" échoue pour environ 29 % des voisins,
+//     sans régularité. Compilé en saut, il était mal prédit une fois sur cinq
+//     (mesure perf) et coûtait plus cher que le calcul lui-même. Sous
+//     "omp simd", le compilateur calcule la force pour tous les voisins et
+//     l'annule par un masque au-delà du rayon de coupure.
+//     La directive affirme que les itérations sont indépendantes : c'est vrai
+//     parce qu'un atome j n'apparaît qu'une fois dans la liste de i, donc
+//     deux itérations n'écrivent jamais dans le même f[j].
+//  -UNIFORM = 1 : tous les types ont les mêmes paramètres, ils sont lus une
+//     fois avant les boucles et le tableau type[] n'est plus consulté
+template<int EVFLAG, int GHOST_NEWTON, int UNIFORM>
 void ForceLJ::compute_halfneigh(Atom &atom, Neighbor &neighbor, int me)
 {
   const int nlocal = atom.nlocal;
@@ -190,6 +218,11 @@ void ForceLJ::compute_halfneigh(Atom &atom, Neighbor &neighbor, int me)
   const MMD_float* const x = atom.x;
   MMD_float* const f = atom.f;
   const int* const type = atom.type;
+
+  // paramètres de la paire de types (0,0), valables pour toutes si UNIFORM
+  const MMD_float cutforcesq0 = cutforcesq[0];
+  const MMD_float sigma6_0 = sigma6[0];
+  const MMD_float epsilon0 = epsilon[0];
 
   // clear force on own and ghost atoms
   for(int i = 0; i < nall; i++) {
@@ -215,39 +248,41 @@ void ForceLJ::compute_halfneigh(Atom &atom, Neighbor &neighbor, int me)
     MMD_float fiy = 0.0;
     MMD_float fiz = 0.0;
 
-#ifdef USE_SIMD
-    #pragma simd reduction (+: fix,fiy,fiz)
-#endif
+    #pragma omp simd reduction(+: fix,fiy,fiz,t_energy,t_virial)
     for(int k = 0; k < numneighs; k++) {
       const int j = neighs[k];
       const MMD_float delx = xtmp - x[j * PAD + 0];
       const MMD_float dely = ytmp - x[j * PAD + 1];
       const MMD_float delz = ztmp - x[j * PAD + 2];
-      const int type_j = type[j];
       const MMD_float rsq = delx * delx + dely * dely + delz * delz;
-      const int type_ij = type_i*ntypes+type_j;
 
-      if(rsq < cutforcesq[type_ij]) {
-        const MMD_float sr2 = 1.0 / rsq;
-        const MMD_float sr6 = sr2 * sr2 * sr2 * sigma6[type_ij];
-        const MMD_float force = 48.0 * sr6 * (sr6 - 0.5) * sr2 * epsilon[type_ij];
+      const int type_ij = UNIFORM ? 0 : type_i * ntypes + type[j];
+      const MMD_float cutsq_ij = UNIFORM ? cutforcesq0 : cutforcesq[type_ij];
+      const MMD_float sigma6_ij = UNIFORM ? sigma6_0 : sigma6[type_ij];
+      const MMD_float epsilon_ij = UNIFORM ? epsilon0 : epsilon[type_ij];
 
-        fix += delx * force;
-        fiy += dely * force;
-        fiz += delz * force;
+      // force nulle au-delà du rayon de coupure
+      const bool in_cutoff = rsq < cutsq_ij;
+      const MMD_float sr2 = 1.0 / rsq;
+      const MMD_float sr6 = sr2 * sr2 * sr2 * sigma6_ij;
+      const MMD_float force = in_cutoff ? 48.0 * sr6 * (sr6 - 0.5) * sr2 * epsilon_ij : 0.0;
 
-        if(GHOST_NEWTON || j < nlocal) {
-          f[j * PAD + 0] -= delx * force;
-          f[j * PAD + 1] -= dely * force;
-          f[j * PAD + 2] -= delz * force;
-        }
+      fix += delx * force;
+      fiy += dely * force;
+      fiz += delz * force;
 
-        if(EVFLAG) {
-          const MMD_float scale = (GHOST_NEWTON || j < nlocal) ? 1.0 : 0.5;
-          t_energy += scale * (4.0 * sr6 * (sr6 - 1.0)) * epsilon[type_ij];
-          t_virial += scale * (delx * delx + dely * dely + delz * delz) * force;
-        }
+      // réaction sur j (3e loi de Newton) ; sans GHOST_NEWTON elle n'est
+      // appliquée qu'aux atomes locaux : force_j vaut alors 0 pour un fantôme
+      const bool newton_j = GHOST_NEWTON || j < nlocal;
+      const MMD_float force_j = newton_j ? force : 0.0;
+      f[j * PAD + 0] -= delx * force_j;
+      f[j * PAD + 1] -= dely * force_j;
+      f[j * PAD + 2] -= delz * force_j;
 
+      if(EVFLAG) {
+        const MMD_float scale = newton_j ? 1.0 : 0.5;
+        t_energy += in_cutoff ? scale * (4.0 * sr6 * (sr6 - 1.0)) * epsilon_ij : 0.0;
+        t_virial += scale * rsq * force;
       }
     }
 
@@ -360,20 +395,23 @@ void ForceLJ::compute_halfneigh_threaded(Atom &atom, Neighbor &neighbor, int me)
 //  -MPI + OpenMP (using full neighborlists)
 //  -gets rid of fj update (read/write to memory)
 //  -use temporary variable for summing up fi
-//  -enables vectorization by:
-//    -get rid of 2d pointers
-//    -use pragma simd to force vectorization of inner loop
-template<int EVFLAG>
+//  -boucle interne vectorisée et sans branchement ("#pragma omp simd") et
+//     paramètres uniformes sortis de la boucle, comme dans compute_halfneigh
+template<int EVFLAG, int UNIFORM>
 void ForceLJ::compute_fullneigh(Atom &atom, Neighbor &neighbor, int me)
 {
   MMD_float t_eng_vdwl = 0;
   MMD_float t_virial = 0;
 
   const int nlocal = atom.nlocal;
-  const int nall = atom.nlocal + atom.nghost;
   const MMD_float* const x = atom.x;
   MMD_float* const f = atom.f;
   const int* const type = atom.type;
+
+  // paramètres de la paire de types (0,0), valables pour toutes si UNIFORM
+  const MMD_float cutforcesq0 = cutforcesq[0];
+  const MMD_float sigma6_0 = sigma6[0];
+  const MMD_float epsilon0 = epsilon[0];
 
   #pragma omp barrier
   // clear force on own and ghost atoms
@@ -400,36 +438,32 @@ void ForceLJ::compute_fullneigh(Atom &atom, Neighbor &neighbor, int me)
     MMD_float fiy = 0;
     MMD_float fiz = 0;
 
-    //pragma simd forces vectorization (ignoring the performance objections of the compiler)
-    //also give hint to use certain vectorlength for MIC, Sandy Bridge and WESTMERE this should be be 8 here
-    //give hint to compiler that fix, fiy and fiz are used for reduction only
-
-#ifdef USE_SIMD
-    #pragma simd reduction (+: fix,fiy,fiz,t_eng_vdwl,t_virial)
-#endif
+    #pragma omp simd reduction(+: fix,fiy,fiz,t_eng_vdwl,t_virial)
     for(int k = 0; k < numneighs; k++) {
       const int j = neighs[k];
       const MMD_float delx = xtmp - x[j * PAD + 0];
       const MMD_float dely = ytmp - x[j * PAD + 1];
       const MMD_float delz = ztmp - x[j * PAD + 2];
-      const int type_j = type[j];
       const MMD_float rsq = delx * delx + dely * dely + delz * delz;
 
-      int type_ij = type_i*ntypes+type_j;
-      if(rsq < cutforcesq[type_ij]) {
-        const MMD_float sr2 = 1.0 / rsq;
-        const MMD_float sr6 = sr2 * sr2 * sr2 * sigma6[type_ij];
-        const MMD_float force = 48.0 * sr6 * (sr6 - 0.5) * sr2 * epsilon[type_ij];
-        fix += delx * force;
-        fiy += dely * force;
-        fiz += delz * force;
+      const int type_ij = UNIFORM ? 0 : type_i * ntypes + type[j];
+      const MMD_float cutsq_ij = UNIFORM ? cutforcesq0 : cutforcesq[type_ij];
+      const MMD_float sigma6_ij = UNIFORM ? sigma6_0 : sigma6[type_ij];
+      const MMD_float epsilon_ij = UNIFORM ? epsilon0 : epsilon[type_ij];
 
-        if(EVFLAG) {
-          t_eng_vdwl += sr6 * (sr6 - 1.0) * epsilon[type_ij];
-          t_virial += (delx * delx + dely * dely + delz * delz) * force;
-        }
+      const bool in_cutoff = rsq < cutsq_ij;
+      const MMD_float sr2 = 1.0 / rsq;
+      const MMD_float sr6 = sr2 * sr2 * sr2 * sigma6_ij;
+      const MMD_float force = in_cutoff ? 48.0 * sr6 * (sr6 - 0.5) * sr2 * epsilon_ij : 0.0;
+
+      fix += delx * force;
+      fiy += dely * force;
+      fiz += delz * force;
+
+      if(EVFLAG) {
+        t_eng_vdwl += in_cutoff ? sr6 * (sr6 - 1.0) * epsilon_ij : 0.0;
+        t_virial += rsq * force;
       }
-      
     }
 
     f[i * PAD + 0] += fix;
@@ -447,5 +481,3 @@ void ForceLJ::compute_fullneigh(Atom &atom, Neighbor &neighbor, int me)
   virial += t_virial;
   #pragma omp barrier
 }
-
-
