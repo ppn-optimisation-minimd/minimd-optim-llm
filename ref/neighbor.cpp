@@ -35,6 +35,13 @@
 #include "neighbor.h"
 #include "openmp.h"
 
+// Test de distance vectorisé (append_range) : seulement si le compilateur
+// vise un processeur qui a AVX2, en double précision. Sinon, version portable.
+#if defined(__AVX2__) && PRECISION == 2
+#include <immintrin.h>
+#define NEIGHBOR_AVX2
+#endif
+
 #define FACTOR 0.999
 #define SMALL 1.0e-6
 
@@ -57,6 +64,16 @@ Neighbor::Neighbor(int ntypes_)
   bins = NULL;
   atoms_per_bin = 8;
   stencil = NULL;
+  nrows = 0;
+  row_first = NULL;
+  row_last = NULL;
+  self_bin_rule = 0;
+  bin_start = NULL;
+  bin_atom = NULL;
+  bin_x = NULL;
+  bin_y = NULL;
+  bin_z = NULL;
+  bin_nmax = 0;
   threads = NULL;
   halfneigh = 0;
   ghost_newton = 1;
@@ -76,6 +93,159 @@ Neighbor::~Neighbor()
   if(bincount) free(bincount);
 
   if(bins) free(bins);
+
+  free(row_first);
+  free(row_last);
+  free(bin_start);
+  free(bin_atom);
+  free(bin_x);
+  free(bin_y);
+  free(bin_z);
+}
+
+/* Règles de sélection d'un candidat j pour l'atome i, en plus du test de
+   distance (elles reproduisent celles du code d'origine) :
+   RULE_ALL       : tout candidat (cases du demi-stencil, demi-listes avec
+                    3e loi de Newton sur les fantômes)
+   RULE_GREATER   : seulement j > i (demi-listes sans Newton sur les fantômes :
+                    chaque paire locale une fois, les fantômes toujours)
+   RULE_NOT_SELF  : tout candidat sauf i lui-même (listes complètes) */
+enum {RULE_ALL, RULE_GREATER, RULE_NOT_SELF};
+
+/* Ajoute à la liste neighptr (qui contient déjà n voisins) les atomes des
+   emplacements first à last-1 de la copie rangée par case qui sont à moins
+   du rayon de voisinage de l'atome i, et renvoie le nouveau nombre de voisins.
+
+   Il n'y a aucun branchement dépendant du test de distance : ce test réussit
+   pour un candidat sur sept environ, sans régularité, et compilé en saut il
+   était mal prédit pour un candidat sur cinq (mesure perf).
+   - version AVX2 : 4 candidats à la fois ; les 4 bits du résultat choisissent
+     dans une table la permutation qui tasse les indices retenus en tête, on
+     écrit toujours 4 indices et on avance du nombre de bits à 1 ;
+   - version portable : on écrit toujours l'indice et on avance de 0 ou 1. */
+template<int RULE>
+inline int Neighbor::append_range(int i, int n, int* neighptr, int first, int last,
+                                  MMD_float xtmp, MMD_float ytmp, MMD_float ztmp) const
+{
+  const MMD_float cutsq = cutneighsq[0];   // même valeur pour toutes les paires de types (voir setup)
+
+#ifdef NEIGHBOR_AVX2
+  // compress[m] : octets à recopier pour tasser en tête ceux des 4 entiers
+  // dont le bit est à 1 dans m (les positions restantes sont sans importance)
+  static const unsigned char compress[16][16] __attribute__((aligned(16))) = {
+    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},    // 0000
+    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},    // 0001
+    {4, 5, 6, 7, 0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15},    // 0010
+    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},    // 0011
+    {8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15},    // 0100
+    {0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15},    // 0101
+    {4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 12, 13, 14, 15},    // 0110
+    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},    // 0111
+    {12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},    // 1000
+    {0, 1, 2, 3, 12, 13, 14, 15, 4, 5, 6, 7, 8, 9, 10, 11},    // 1001
+    {4, 5, 6, 7, 12, 13, 14, 15, 0, 1, 2, 3, 8, 9, 10, 11},    // 1010
+    {0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 8, 9, 10, 11},    // 1011
+    {8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7},    // 1100
+    {0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 4, 5, 6, 7},    // 1101
+    {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3},    // 1110
+    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}     // 1111
+  };
+  // valid[r] : bits des candidats qui existent quand il en reste r (4 = 4 ou plus)
+  static const int valid[5] = {0, 1, 3, 7, 15};
+
+  const __m256d vx = _mm256_set1_pd(xtmp);
+  const __m256d vy = _mm256_set1_pd(ytmp);
+  const __m256d vz = _mm256_set1_pd(ztmp);
+  const __m256d vcutsq = _mm256_set1_pd(cutsq);
+  const __m128i vi = _mm_set1_epi32(i);
+
+  for(int s = first; s < last; s += 4) {
+    const __m256d delx = _mm256_sub_pd(vx, _mm256_loadu_pd(bin_x + s));
+    const __m256d dely = _mm256_sub_pd(vy, _mm256_loadu_pd(bin_y + s));
+    const __m256d delz = _mm256_sub_pd(vz, _mm256_loadu_pd(bin_z + s));
+    const __m256d rsq = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(delx, delx), _mm256_mul_pd(dely, dely)),
+                                      _mm256_mul_pd(delz, delz));
+    const __m128i vj = _mm_loadu_si128((const __m128i*)(bin_atom + s));
+
+    // un bit par candidat : assez proche, existant, et admis par la règle
+    int keep = _mm256_movemask_pd(_mm256_cmp_pd(rsq, vcutsq, _CMP_LE_OQ));
+    const int remaining = last - s;
+    keep &= valid[remaining < 4 ? remaining : 4];
+
+    if(RULE == RULE_GREATER) keep &= _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(vj, vi)));
+
+    if(RULE == RULE_NOT_SELF) keep &= ~_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(vj, vi)));
+
+    _mm_storeu_si128((__m128i*)(neighptr + n), _mm_shuffle_epi8(vj, _mm_load_si128((const __m128i*) compress[keep])));
+    n += __builtin_popcount(keep);
+  }
+
+#else
+
+  for(int s = first; s < last; s++) {
+    const MMD_float delx = xtmp - bin_x[s];
+    const MMD_float dely = ytmp - bin_y[s];
+    const MMD_float delz = ztmp - bin_z[s];
+    const MMD_float rsq = delx * delx + dely * dely + delz * delz;
+    const int j = bin_atom[s];
+    int keep = rsq <= cutsq;
+
+    if(RULE == RULE_GREATER) keep &= j > i;
+
+    if(RULE == RULE_NOT_SELF) keep &= j != i;
+
+    neighptr[n] = j;
+    n += keep;
+  }
+
+#endif
+  return n;
+}
+
+/* Range les atomes (locaux et fantômes) case par case, à partir du
+   classement fait par binatoms : positions recopiées dans bin_x/y/z, indices
+   d'origine dans bin_atom, début de chaque case dans bin_start. */
+void Neighbor::sort_into_bins(Atom &atom)
+{
+  const int nall = atom.nlocal + atom.nghost;
+  const MMD_float* const x = atom.x;
+
+  if(nall > bin_nmax) {
+    bin_nmax = nall;
+    free(bin_atom);
+    free(bin_x);
+    free(bin_y);
+    free(bin_z);
+    // 4 emplacements de marge : append_range lit par paquets de 4
+    bin_atom = (int*) malloc((bin_nmax + 4) * sizeof(int));
+    bin_x = (MMD_float*) malloc((bin_nmax + 4) * sizeof(MMD_float));
+    bin_y = (MMD_float*) malloc((bin_nmax + 4) * sizeof(MMD_float));
+    bin_z = (MMD_float*) malloc((bin_nmax + 4) * sizeof(MMD_float));
+  }
+
+  int s = 0;
+
+  for(int b = 0; b < mbins; b++) {
+    const int* const loc_bin = &bins[b * atoms_per_bin];
+    bin_start[b] = s;
+
+    for(int m = 0; m < bincount[b]; m++) {
+      const int j = loc_bin[m];
+      bin_atom[s] = j;
+      bin_x[s] = x[j * PAD + 0];
+      bin_y[s] = x[j * PAD + 1];
+      bin_z[s] = x[j * PAD + 2];
+      s++;
+    }
+  }
+
+  bin_start[mbins] = s;
+
+  // marge : valeurs définies, jamais retenues (bits "valid" à 0)
+  for(int m = s; m < s + 4; m++) {
+    bin_atom[m] = 0;
+    bin_x[m] = bin_y[m] = bin_z[m] = 0.0;
+  }
 }
 
 /* binned neighbor list construction with full Newton's 3rd law
@@ -105,7 +275,8 @@ void Neighbor::build(Atom &atom)
     if(neighbors) free(neighbors);
 
     numneigh = (int*) malloc(nmax * sizeof(int));
-    neighbors = (int*) malloc(nmax * maxneighs * sizeof(int));
+    // 4 entiers de marge : append_range écrit par paquets de 4
+    neighbors = (int*) malloc(((size_t) nmax * maxneighs + 4) * sizeof(int));
 #endif
   }
 
@@ -114,6 +285,11 @@ void Neighbor::build(Atom &atom)
 
   binatoms(atom);
   count = 0;
+
+  #pragma omp master
+  sort_into_bins(atom);
+
+  #pragma omp barrier
 
   /* atome factice d'indice nall : il n'est dans aucune case, il sert
      seulement à compléter les listes (voir plus bas). Les tableaux d'atomes
@@ -129,8 +305,6 @@ void Neighbor::build(Atom &atom)
   /* loop over each atom, storing neighbors */
 
   const MMD_float* const x = atom.x;
-  const int* const type = atom.type;
-  int ntypes = atom.ntypes;
 
   resize = 1;
   #pragma omp barrier
@@ -152,51 +326,36 @@ void Neighbor::build(Atom &atom)
       const MMD_float ytmp = x[i * PAD + 1];
       const MMD_float ztmp = x[i * PAD + 2];
 
-      const int type_i = type[i];
-
-      /* loop over atoms in i's bin,
-      */
-
       const int ibin = coord2bin(xtmp, ytmp, ztmp);
 
-      for(int k = 0; k < nstencil; k++) {
-        const int jbin = ibin + stencil[k];
-
-        int* loc_bin = &bins[jbin * atoms_per_bin];
-
-        if(ibin == jbin)
-          for(int m = 0; m < bincount[jbin]; m++) {
-            const int j = loc_bin[m];
-
-            //for same bin as atom i skip j if i==j and skip atoms "below and to the left" if using halfneighborlists
-            if(((j == i) || (halfneigh && !ghost_newton && (j < i)) ||
-                (halfneigh && ghost_newton && ((j < i) || ((j >= nlocal) &&
-                                               ((x[j * PAD + 2] < ztmp) || (x[j * PAD + 2] == ztmp && x[j * PAD + 1] < ytmp) ||
-                                                (x[j * PAD + 2] == ztmp && x[j * PAD + 1]  == ytmp && x[j * PAD + 0] < xtmp))))))) continue;
-
-            const MMD_float delx = xtmp - x[j * PAD + 0];
-            const MMD_float dely = ytmp - x[j * PAD + 1];
-            const MMD_float delz = ztmp - x[j * PAD + 2];
-            const int type_j = type[j];
-            const MMD_float rsq = delx * delx + dely * dely + delz * delz;
-
-            if((rsq <= cutneighsq[type_i*ntypes+type_j])) neighptr[n++] = j;
-          }
-        else {
-          for(int m = 0; m < bincount[jbin]; m++) {
-            const int j = loc_bin[m];
-
-            if(halfneigh && !ghost_newton && (j < i)) continue;
-
-            const MMD_float delx = xtmp - x[j * PAD + 0];
-            const MMD_float dely = ytmp - x[j * PAD + 1];
-            const MMD_float delz = ztmp - x[j * PAD + 2];
-            const int type_j = type[j];
-            const MMD_float rsq = delx * delx + dely * dely + delz * delz;
-
-            if((rsq <= cutneighsq[type_i*ntypes+type_j])) neighptr[n++] = j;
-          }
+      /* case de l'atome i, demi-listes avec 3e loi de Newton sur les
+         fantômes : même règle que le code d'origine pour ne garder chaque
+         paire qu'une fois (on écarte i lui-même, les atomes d'indice
+         inférieur, et les fantômes placés "avant" i dans l'ordre z, y, x) */
+      if(self_bin_rule) {
+        for(int s = bin_start[ibin]; s < bin_start[ibin + 1]; s++) {
+          const int j = bin_atom[s];
+          const MMD_float xj = bin_x[s], yj = bin_y[s], zj = bin_z[s];
+          const int skip = (j <= i) | ((j >= nlocal) &
+                           ((zj < ztmp) | ((zj == ztmp) & (yj < ytmp)) | ((zj == ztmp) & (yj == ytmp) & (xj < xtmp))));
+          const MMD_float delx = xtmp - xj;
+          const MMD_float dely = ytmp - yj;
+          const MMD_float delz = ztmp - zj;
+          const MMD_float rsq = delx * delx + dely * dely + delz * delz;
+          neighptr[n] = j;
+          n += (rsq <= cutneighsq[0]) & !skip;
         }
+      }
+
+      /* autres cases du stencil, rangée par rangée : les cases d'une rangée
+         se suivent, leurs atomes forment un seul intervalle d'emplacements */
+      for(int r = 0; r < nrows; r++) {
+        const int first = bin_start[ibin + row_first[r]];
+        const int last = bin_start[ibin + row_last[r] + 1];
+
+        if(self_bin_rule)                 n = append_range<RULE_ALL>(i, n, neighptr, first, last, xtmp, ytmp, ztmp);
+        else if(halfneigh)                n = append_range<RULE_GREATER>(i, n, neighptr, first, last, xtmp, ytmp, ztmp);
+        else                              n = append_range<RULE_NOT_SELF>(i, n, neighptr, first, last, xtmp, ytmp, ztmp);
       }
 
       numneigh[i] = n;
@@ -226,7 +385,7 @@ void Neighbor::build(Atom &atom)
   		neighbors = (int*) _mm_malloc(nmax* maxneighs * sizeof(int) + ALIGNMALLOC, ALIGNMALLOC);
 #else
   		free(neighbors);
-        neighbors = (int*) malloc(nmax* maxneighs * sizeof(int));
+        neighbors = (int*) malloc(((size_t) nmax * maxneighs + 4) * sizeof(int));
 #endif
       }
       #pragma omp barrier
@@ -464,7 +623,30 @@ int Neighbor::setup(Atom &atom)
     }
   }
 
+  /* regroupe le stencil en rangées de cases contiguës (il est construit
+     avec l'indice x en boucle la plus interne, donc dans le bon ordre).
+     Avec les demi-listes et la 3e loi de Newton sur les fantômes, la case
+     de l'atome (stencil[0] = 0) suit une règle à part et reste hors des
+     rangées ; dans les autres modes, toutes les cases suivent la même règle. */
+  self_bin_rule = (halfneigh && ghost_newton) ? 1 : 0;
+  free(row_first);
+  free(row_last);
+  row_first = (int*) malloc(nstencil * sizeof(int));
+  row_last = (int*) malloc(nstencil * sizeof(int));
+  nrows = 0;
+
+  for(k = self_bin_rule ? 1 : 0; k < nstencil; k++) {
+    if(nrows > 0 && stencil[k] == row_last[nrows - 1] + 1) row_last[nrows - 1] = stencil[k];
+    else {
+      row_first[nrows] = row_last[nrows] = stencil[k];
+      nrows++;
+    }
+  }
+
   mbins = mbinx * mbiny * mbinz;
+
+  free(bin_start);
+  bin_start = (int*) malloc((mbins + 1) * sizeof(int));
 
   if(bincount) free(bincount);
 

@@ -81,6 +81,30 @@ class Neighbor
     int nstencil;                    // # of bins in stencil
     int* stencil;                    // stencil list of bin offsets
 
+    // Le même stencil regroupé en rangées : les cases ibin+row_first[r] à
+    // ibin+row_last[r] se suivent le long de x. La case de l'atome lui-même
+    // n'y figure pas quand elle obéit à une règle à part (self_bin_rule).
+    int nrows;
+    int* row_first;
+    int* row_last;
+    int self_bin_rule;
+
+    // Copie des atomes rangée case par case, refaite à chaque construction :
+    // les atomes de la case b occupent les emplacements bin_start[b] à
+    // bin_start[b+1]-1 ; bin_atom donne l'indice d'origine, bin_x/y/z la
+    // position (un tableau par coordonnée, pour un test de distance vectorisé).
+    int* bin_start;
+    int* bin_atom;
+    MMD_float* bin_x;
+    MMD_float* bin_y;
+    MMD_float* bin_z;
+    int bin_nmax;                    // capacité de bin_atom, bin_x, bin_y, bin_z
+
+    void sort_into_bins(Atom &);     // remplit la copie rangée par case
+    template<int RULE>
+    int append_range(int i, int n, int* neighptr, int first, int last,
+                     MMD_float xtmp, MMD_float ytmp, MMD_float ztmp) const;
+
     int mbinx, mbiny, mbinz;
     int mbinxlo, mbinylo, mbinzlo;
     MMD_float binsizex, binsizey, binsizez;
