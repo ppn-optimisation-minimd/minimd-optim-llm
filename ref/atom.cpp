@@ -71,9 +71,9 @@ Atom::~Atom()
 void Atom::growarray()
 {
   int nold = nmax;
-  // Croissance geometrique (x1,5, au moins DELTA) : chaque agrandissement
-  // realloue et recopie tous les tableaux, donc un pas fixe de DELTA atomes
-  // coutait un temps quadratique en nombre d'atomes (200 recopies pour 4 M).
+  // Croissance géométrique (x1,5, au moins DELTA) : chaque agrandissement
+  // réalloue et recopie tous les tableaux, donc un pas fixe de DELTA atomes
+  // coûtait un temps quadratique en nombre d'atomes (200 recopies pour 4 M).
   nmax += (nmax / 2 > DELTA) ? nmax / 2 : DELTA;
   x = (MMD_float*) realloc_2d_MMD_float_array(x, nmax, PAD, PAD * nold);
   v = (MMD_float*) realloc_2d_MMD_float_array(v, nmax, PAD, PAD * nold);
@@ -278,34 +278,35 @@ MMD_float* Atom::realloc_2d_MMD_float_array(MMD_float* array,
   return newarray;
 }
 
-/* create a 2-d MMD_float array */
+/* create a 2-d MMD_float array
+   - mis à zéro : le 4e réel de chaque atome (PAD = 4) doit valoir 0.
+     calloc rend des pages déjà nulles sans les toucher : la partie du
+     tableau qui ne sert pas encore n'occupe pas de mémoire physique.
+   - aligné sur une ligne de cache (64 octets) : avec PAD = 4, un atome ne
+     chevauche jamais deux lignes et se charge par une lecture alignée.
+     L'adresse rendue par calloc est rangée juste avant le tableau, pour
+     destroy_2d_MMD_float_array. */
 
 MMD_float* Atom::create_2d_MMD_float_array(int n1, int n2)
 {
-  MMD_float* array;
-
   if(n1 * n2 == 0) return NULL;
 
-  #ifdef ALIGNMALLOC
-    array = (MMD_float*) _mm_malloc((n1 * n2 + 1024 + 1) * sizeof(MMD_float), ALIGNMALLOC);
-  #else
-    array = (MMD_float*) malloc((n1 * n2 + 1024 + 1) * sizeof(MMD_float));
-  #endif
+  const size_t bytes = ((size_t) n1 * n2 + 1024 + 1) * sizeof(MMD_float);
+  const size_t align = 64;
+  char* const raw = (char*) calloc(1, bytes + align + sizeof(void*));
 
-  return array;
+  if(raw == NULL) return NULL;
+
+  char* const aligned = raw + sizeof(void*) + (align - ((size_t)(raw + sizeof(void*)) & (align - 1))) % align;
+  ((void**) aligned)[-1] = raw;
+  return (MMD_float*) aligned;
 }
 
 /* free memory of a 2-d MMD_float array */
 
 void Atom::destroy_2d_MMD_float_array(MMD_float* array)
 {
-  if(array != NULL) {
-  #ifdef ALIGNMALLOC
-	_mm_free(array);
-  #else
-      free(array);
-  #endif
-  }
+  if(array != NULL) free(((void**) array)[-1]);
 }
 
 int * Atom::realloc_1d_int_array(int* array,

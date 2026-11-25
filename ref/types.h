@@ -74,7 +74,13 @@ typedef int MMD_int;
 typedef int MMD_bigint;
 
 
-#ifndef PAD4
+// PAD = nombre de réels par atome dans les tableaux x, v, f, xold.
+// 4 par défaut : un atome (x, y, z, 0) occupe 32 octets, soit exactement un
+// registre AVX de 256 bits, et avec des tableaux alignés sur 64 octets il ne
+// chevauche jamais deux lignes de cache. Le 4e réel vaut toujours 0 : les
+// tableaux sont alloués à zéro et personne ne l'écrit.
+// -DPAD3 redonne la disposition d'origine (3 réels par atome).
+#ifdef PAD3
 #define PAD 3
 #else
 #define PAD 4
