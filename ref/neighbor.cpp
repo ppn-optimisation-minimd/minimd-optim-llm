@@ -265,11 +265,15 @@ void Neighbor::build(Atom &atom)
 
   if(nall > nmax) {
     nmax = nall;
+    free(neighstart);
+    neighstart = (int*) malloc(nmax * sizeof(int));
+    // NEIGH_MARGIN entiers de marge après la fin utile (voir neighbor.h)
+    const size_t neighbors_bytes = ((size_t) nmax * maxneighs + NEIGH_MARGIN) * sizeof(int);
 #ifdef ALIGNMALLOC
     if(numneigh) _mm_free(numneigh);
     numneigh = (int*) _mm_malloc(nmax * sizeof(int) + ALIGNMALLOC, ALIGNMALLOC);
     if(neighbors) _mm_free(neighbors);	
-    neighbors = (int*) _mm_malloc(nmax * maxneighs * sizeof(int) + ALIGNMALLOC, ALIGNMALLOC);
+    neighbors = (int*) _mm_malloc(neighbors_bytes + ALIGNMALLOC, ALIGNMALLOC);
 #else
 
     if(numneigh) free(numneigh);
@@ -277,10 +281,7 @@ void Neighbor::build(Atom &atom)
     if(neighbors) free(neighbors);
 
     numneigh = (int*) malloc(nmax * sizeof(int));
-    free(neighstart);
-    neighstart = (int*) malloc(nmax * sizeof(int));
-    // 4 entiers de marge : append_range écrit par paquets de 4
-    neighbors = (int*) malloc(((size_t) nmax * maxneighs + 4) * sizeof(int));
+    neighbors = (int*) malloc(neighbors_bytes);
 #endif
   }
 
@@ -400,12 +401,13 @@ void Neighbor::build(Atom &atom)
       #pragma omp master
       {
         maxneighs = (static_cast<int>(new_maxneighs * 1.2) + 3) & ~3;   // reste un multiple de 4
+        const size_t neighbors_bytes = ((size_t) nmax * maxneighs + NEIGH_MARGIN) * sizeof(int);
 #ifdef ALIGNMALLOC
   		_mm_free(neighbors);
-  		neighbors = (int*) _mm_malloc(nmax* maxneighs * sizeof(int) + ALIGNMALLOC, ALIGNMALLOC);
+  		neighbors = (int*) _mm_malloc(neighbors_bytes + ALIGNMALLOC, ALIGNMALLOC);
 #else
   		free(neighbors);
-        neighbors = (int*) malloc(((size_t) nmax * maxneighs + 4) * sizeof(int));
+        neighbors = (int*) malloc(neighbors_bytes);
 #endif
       }
       #pragma omp barrier

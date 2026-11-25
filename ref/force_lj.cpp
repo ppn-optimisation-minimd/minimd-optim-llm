@@ -374,6 +374,17 @@ void ForceLJ::compute_halfneigh_avx2(Atom &atom, Neighbor &neighbor, int me)
     for(int k = 0; k < numneighs; k += 4) {
       const long j0 = neighs[k], j1 = neighs[k + 1], j2 = neighs[k + 2], j3 = neighs[k + 3];
 
+      // préchargement : on demande dès maintenant au processeur de ramener
+      // en cache la position et la force de deux des quatre voisins qui
+      // seront traités NEIGH_PREFETCH indices plus loin (les listes étant
+      // rangées bout à bout, ce sont ceux des atomes i suivants). Leurs
+      // adresses dépendent de la liste : le préchargeur matériel ne peut pas
+      // les deviner. Distance et nombre réglés par la mesure.
+      _mm_prefetch((const char*)(x + (long) neighs[k + NEIGH_PREFETCH] * PAD), _MM_HINT_T0);
+      _mm_prefetch((const char*)(f + (long) neighs[k + NEIGH_PREFETCH] * PAD), _MM_HINT_T0);
+      _mm_prefetch((const char*)(x + (long) neighs[k + NEIGH_PREFETCH + 2] * PAD), _MM_HINT_T0);
+      _mm_prefetch((const char*)(f + (long) neighs[k + NEIGH_PREFETCH + 2] * PAD), _MM_HINT_T0);
+
       // vecteurs i -> j : un registre (delx, dely, delz, 0) par voisin
       const __m256d d0 = _mm256_sub_pd(xi, _mm256_load_pd(x + j0 * PAD));
       const __m256d d1 = _mm256_sub_pd(xi, _mm256_load_pd(x + j1 * PAD));

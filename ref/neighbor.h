@@ -36,6 +36,12 @@
 #include "threadData.h"
 #include "timer.h"
 
+// Marge, en nombre d'entiers, allouée après la fin utile de neighbors[] :
+// la construction écrit par paquets de 4 et le noyau de force AVX2 lit les
+// indices NEIGH_PREFETCH positions en avance pour précharger les atomes.
+#define NEIGH_PREFETCH 256
+#define NEIGH_MARGIN (NEIGH_PREFETCH + 8)
+
 class Neighbor
 {
   public:
