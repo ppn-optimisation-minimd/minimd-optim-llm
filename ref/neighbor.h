@@ -48,7 +48,10 @@ class Neighbor
 
     int* numneigh;                   // # of neighbors for each atom
     int* neighbors;                  // array of neighbors of each atom
-    int maxneighs;				   // max number of neighbors per atom
+                                     // la liste de l'atome i occupe neighbors[i*maxneighs ...] ; après ses
+                                     // numneigh[i] voisins, elle est complétée jusqu'au multiple de 4 suivant
+                                     // par l'indice nlocal+nghost d'un atome factice placé très loin
+    int maxneighs;				   // max number of neighbors per atom (toujours un multiple de 4)
     int halfneigh;
 
     MMD_int ghost_newton;

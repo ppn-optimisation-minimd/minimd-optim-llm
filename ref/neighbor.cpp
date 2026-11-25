@@ -38,6 +38,12 @@
 #define FACTOR 0.999
 #define SMALL 1.0e-6
 
+// Coordonnée de l'atome factice qui complète les listes de voisins (voir
+// neighbor.h). Assez grande pour que l'atome soit hors de portée de tout le
+// monde, assez petite pour que 1/r^2 et ses puissances restent des nombres
+// normaux (pas de dénormalisés, qui ralentiraient le calcul).
+#define DUMMY_COORD 1.0e15
+
 Neighbor::Neighbor(int ntypes_)
 {
   ncalls = 0;
@@ -108,6 +114,18 @@ void Neighbor::build(Atom &atom)
 
   binatoms(atom);
   count = 0;
+
+  /* atome factice d'indice nall : il n'est dans aucune case, il sert
+     seulement à compléter les listes (voir plus bas). Les tableaux d'atomes
+     sont alloués avec une marge de 1024 éléments, l'indice nall existe donc
+     toujours. */
+  #pragma omp master
+  {
+    atom.x[nall * PAD + 0] = DUMMY_COORD;
+    atom.x[nall * PAD + 1] = DUMMY_COORD;
+    atom.x[nall * PAD + 2] = DUMMY_COORD;
+  }
+
   /* loop over each atom, storing neighbors */
 
   const MMD_float* const x = atom.x;
@@ -183,6 +201,13 @@ void Neighbor::build(Atom &atom)
 
       numneigh[i] = n;
 
+      /* complète la liste jusqu'au multiple de 4 suivant avec l'atome
+         factice : un noyau de force vectorisé peut la parcourir par paquets
+         de 4 sans traiter de reliquat. numneigh[i] reste le vrai nombre de
+         voisins. Comme maxneighs est un multiple de 4 et que n < maxneighs
+         (sinon la liste est reconstruite), on ne sort pas de la ligne de i. */
+      for(int p = n; p < ((n + 3) & ~3); p++) neighptr[p] = nall;
+
       if(n >= maxneighs) {
         resize = 1;
 
@@ -195,7 +220,7 @@ void Neighbor::build(Atom &atom)
     if(resize) {
       #pragma omp master
       {
-        maxneighs = new_maxneighs * 1.2;
+        maxneighs = (static_cast<int>(new_maxneighs * 1.2) + 3) & ~3;   // reste un multiple de 4
 #ifdef ALIGNMALLOC
   		_mm_free(neighbors);
   		neighbors = (int*) _mm_malloc(nmax* maxneighs * sizeof(int) + ALIGNMALLOC, ALIGNMALLOC);

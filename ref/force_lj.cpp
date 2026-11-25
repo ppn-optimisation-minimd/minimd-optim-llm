@@ -38,6 +38,15 @@
 #define VECTORLENGTH 4
 #endif
 
+// Noyau écrit avec les intrinsèques AVX2 (compute_halfneigh_avx2) : seulement
+// si le compilateur vise un processeur qui a AVX2 et FMA, en double précision
+// et avec 3 doubles par atome. Sinon (autre processeur, Mac ARM, -march=x86-64)
+// c'est le noyau portable compute_halfneigh qui sert.
+#if defined(__AVX2__) && defined(__FMA__) && PRECISION == 2 && PAD == 3
+#include <immintrin.h>
+#define LJ_HALFNEIGH_AVX2
+#endif
+
 ForceLJ::ForceLJ(int ntypes_)
 {
   cutforce = 0.0;
@@ -110,7 +119,18 @@ void ForceLJ::compute(Atom &atom, Neighbor &neighbor, Comm &comm, int me)
       }
     }
 
-    // un seul thread : le noyau est instancié pour chaque combinaison
+#ifdef LJ_HALFNEIGH_AVX2
+    if(uniform) {
+      switch((evflag ? 2 : 0) + (neighbor.ghost_newton ? 1 : 0)) {
+        case 0: return compute_halfneigh_avx2<0, 0>(atom, neighbor, me);
+        case 1: return compute_halfneigh_avx2<0, 1>(atom, neighbor, me);
+        case 2: return compute_halfneigh_avx2<1, 0>(atom, neighbor, me);
+        default: return compute_halfneigh_avx2<1, 1>(atom, neighbor, me);
+      }
+    }
+#endif
+
+    // un seul thread, noyau portable : il est instancié pour chaque combinaison
     // (énergie/viriel, Newton sur les fantômes, paramètres uniformes)
     switch((evflag ? 4 : 0) + (neighbor.ghost_newton ? 2 : 0) + (uniform ? 1 : 0)) {
       case 0: return compute_halfneigh<0, 0, 0>(atom, neighbor, me);
@@ -296,6 +316,152 @@ void ForceLJ::compute_halfneigh(Atom &atom, Neighbor &neighbor, int me)
   virial += t_virial;
 
 }
+
+#ifdef LJ_HALFNEIGH_AVX2
+// somme des 4 éléments d'un vecteur
+static inline double hsum256(__m256d v)
+{
+  const __m128d s = _mm_add_pd(_mm256_castpd256_pd128(v), _mm256_extractf128_pd(v, 1));
+  return _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s)));
+}
+
+//même calcul que compute_halfneigh avec UNIFORM = 1, écrit avec les
+//intrinsèques AVX2 : 4 voisins de l'atome i sont traités à la fois.
+//  -rassemblement (gather) : les positions des 4 voisins sont lues dans x[]
+//     (3 doubles par atome) et rangées en trois vecteurs xj, yj, zj
+//  -calcul : une seule suite d'instructions sur 4 doubles, sans branchement ;
+//     la force est annulée par un masque au-delà du rayon de coupure
+//  -dispersion (scatter) : AVX2 n'a pas d'écriture dispersée, la réaction est
+//     retranchée de f[j] atome par atome (x et y ensemble, puis z)
+//  -pas de boucle de reliquat : Neighbor::build complète chaque liste à un
+//     multiple de 4 avec un atome factice très éloigné, dont la force est
+//     nulle comme pour tout voisin au-delà du rayon de coupure
+template<int EVFLAG, int GHOST_NEWTON>
+void ForceLJ::compute_halfneigh_avx2(Atom &atom, Neighbor &neighbor, int me)
+{
+  const int nlocal = atom.nlocal;
+  const int nall = atom.nlocal + atom.nghost;
+  const double* const x = atom.x;
+  double* const f = atom.f;
+
+  // clear force on own and ghost atoms, and on the dummy atom (index nall)
+  for(int i = 0; i < (nall + 1) * PAD; i++) f[i] = 0.0;
+
+  const __m256d cutsq = _mm256_set1_pd(cutforcesq[0]);
+  const __m256d sig6 = _mm256_set1_pd(sigma6[0]);
+  const __m256d eps48 = _mm256_set1_pd(48.0 * epsilon[0]);
+  const __m256d eps4 = _mm256_set1_pd(4.0 * epsilon[0]);
+  const __m256d one = _mm256_set1_pd(1.0);
+  const __m256d half = _mm256_set1_pd(0.5);
+  const __m128i vnlocal = _mm_set1_epi32(nlocal);
+
+  __m256d v_energy = _mm256_setzero_pd();
+  __m256d v_virial = _mm256_setzero_pd();
+
+  for(int i = 0; i < nlocal; i++) {
+    const int* const neighs = &neighbor.neighbors[i * neighbor.maxneighs];
+    const int numneighs = neighbor.numneigh[i];
+    const __m256d xi = _mm256_set1_pd(x[i * PAD + 0]);
+    const __m256d yi = _mm256_set1_pd(x[i * PAD + 1]);
+    const __m256d zi = _mm256_set1_pd(x[i * PAD + 2]);
+
+    __m256d fxi = _mm256_setzero_pd();
+    __m256d fyi = _mm256_setzero_pd();
+    __m256d fzi = _mm256_setzero_pd();
+
+    for(int k = 0; k < numneighs; k += 4) {
+      const long j0 = neighs[k], j1 = neighs[k + 1], j2 = neighs[k + 2], j3 = neighs[k + 3];
+
+      // rassemblement : (x,y) des voisins 0 et 2 dans un registre, 1 et 3
+      // dans un autre, puis entrelacement -> xj = x0 x1 x2 x3, yj = y0 y1 y2 y3
+      const double* const x0 = x + j0 * PAD;
+      const double* const x1 = x + j1 * PAD;
+      const double* const x2 = x + j2 * PAD;
+      const double* const x3 = x + j3 * PAD;
+      const __m256d xy02 = _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(x0)), _mm_loadu_pd(x2), 1);
+      const __m256d xy13 = _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(x1)), _mm_loadu_pd(x3), 1);
+      const __m256d xj = _mm256_unpacklo_pd(xy02, xy13);
+      const __m256d yj = _mm256_unpackhi_pd(xy02, xy13);
+      const __m128d z01 = _mm_loadh_pd(_mm_load_sd(x0 + 2), x1 + 2);
+      const __m128d z23 = _mm_loadh_pd(_mm_load_sd(x2 + 2), x3 + 2);
+      const __m256d zj = _mm256_insertf128_pd(_mm256_castpd128_pd256(z01), z23, 1);
+
+      const __m256d delx = _mm256_sub_pd(xi, xj);
+      const __m256d dely = _mm256_sub_pd(yi, yj);
+      const __m256d delz = _mm256_sub_pd(zi, zj);
+      const __m256d rsq = _mm256_fmadd_pd(delx, delx, _mm256_fmadd_pd(dely, dely, _mm256_mul_pd(delz, delz)));
+
+      // masque : tous les bits à 1 pour les voisins sous le rayon de coupure
+      const __m256d in_cutoff = _mm256_cmp_pd(rsq, cutsq, _CMP_LT_OQ);
+      const __m256d sr2 = _mm256_div_pd(one, rsq);
+      const __m256d sr6 = _mm256_mul_pd(_mm256_mul_pd(_mm256_mul_pd(sr2, sr2), sr2), sig6);
+      // force = 48 epsilon sr6 (sr6 - 0,5) sr2, annulée hors du rayon de coupure
+      const __m256d force = _mm256_and_pd(in_cutoff,
+                              _mm256_mul_pd(_mm256_mul_pd(eps48, sr6), _mm256_mul_pd(_mm256_sub_pd(sr6, half), sr2)));
+
+      fxi = _mm256_fmadd_pd(delx, force, fxi);
+      fyi = _mm256_fmadd_pd(dely, force, fyi);
+      fzi = _mm256_fmadd_pd(delz, force, fzi);
+
+      // réaction sur j ; sans GHOST_NEWTON elle n'est appliquée qu'aux atomes
+      // locaux (masque local_j : indice j < nlocal)
+      __m256d force_j = force;
+      __m256d local_j = one;
+
+      if(!GHOST_NEWTON) {
+        const __m128i vj = _mm_loadu_si128((const __m128i*)(neighs + k));
+        local_j = _mm256_castsi256_pd(_mm256_cvtepi32_epi64(_mm_cmpgt_epi32(vnlocal, vj)));
+        force_j = _mm256_and_pd(force, local_j);
+      }
+
+      const __m256d fxj = _mm256_mul_pd(delx, force_j);
+      const __m256d fyj = _mm256_mul_pd(dely, force_j);
+      const __m256d fzj = _mm256_mul_pd(delz, force_j);
+
+      // dispersion : fxy02 = fx0 fy0 fx2 fy2, fxy13 = fx1 fy1 fx3 fy3
+      const __m256d fxy02 = _mm256_unpacklo_pd(fxj, fyj);
+      const __m256d fxy13 = _mm256_unpackhi_pd(fxj, fyj);
+      const __m128d fz01 = _mm256_castpd256_pd128(fzj);
+      const __m128d fz23 = _mm256_extractf128_pd(fzj, 1);
+      double* const f0 = f + j0 * PAD;
+      double* const f1 = f + j1 * PAD;
+      double* const f2 = f + j2 * PAD;
+      double* const f3 = f + j3 * PAD;
+      _mm_storeu_pd(f0, _mm_sub_pd(_mm_loadu_pd(f0), _mm256_castpd256_pd128(fxy02)));
+      _mm_store_sd(f0 + 2, _mm_sub_sd(_mm_load_sd(f0 + 2), fz01));
+      _mm_storeu_pd(f1, _mm_sub_pd(_mm_loadu_pd(f1), _mm256_castpd256_pd128(fxy13)));
+      _mm_store_sd(f1 + 2, _mm_sub_sd(_mm_load_sd(f1 + 2), _mm_unpackhi_pd(fz01, fz01)));
+      _mm_storeu_pd(f2, _mm_sub_pd(_mm_loadu_pd(f2), _mm256_extractf128_pd(fxy02, 1)));
+      _mm_store_sd(f2 + 2, _mm_sub_sd(_mm_load_sd(f2 + 2), fz23));
+      _mm_storeu_pd(f3, _mm_sub_pd(_mm_loadu_pd(f3), _mm256_extractf128_pd(fxy13, 1)));
+      _mm_store_sd(f3 + 2, _mm_sub_sd(_mm_load_sd(f3 + 2), _mm_unpackhi_pd(fz23, fz23)));
+
+      if(EVFLAG) {
+        // énergie 4 epsilon sr6 (sr6 - 1) et viriel rsq * force ; une paire
+        // avec un fantôme compte pour moitié sans GHOST_NEWTON
+        __m256d energy = _mm256_and_pd(in_cutoff, _mm256_mul_pd(_mm256_mul_pd(eps4, sr6), _mm256_sub_pd(sr6, one)));
+        __m256d vir = _mm256_mul_pd(rsq, force);
+
+        if(!GHOST_NEWTON) {
+          const __m256d scale = _mm256_blendv_pd(half, one, local_j);
+          energy = _mm256_mul_pd(energy, scale);
+          vir = _mm256_mul_pd(vir, scale);
+        }
+
+        v_energy = _mm256_add_pd(v_energy, energy);
+        v_virial = _mm256_add_pd(v_virial, vir);
+      }
+    }
+
+    f[i * PAD + 0] += hsum256(fxi);
+    f[i * PAD + 1] += hsum256(fyi);
+    f[i * PAD + 2] += hsum256(fzi);
+  }
+
+  eng_vdwl += hsum256(v_energy);
+  virial += hsum256(v_virial);
+}
+#endif
 
 //optimised version of compute
 //  -MPI + OpenMP (atomics for fj update)
