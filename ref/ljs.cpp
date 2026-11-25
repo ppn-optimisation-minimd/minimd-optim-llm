@@ -443,8 +443,15 @@ int main(int argc, char** argv)
   }
 
   comm.exchange(atom);
-  if(sort>0)
+
+  // Tri spatial des atomes dès le départ, si le tri est activé (il l'est par
+  // défaut, à la fréquence de reconstruction des listes). Sans cela le premier
+  // tri n'arrivait qu'après sort_every pas, et tous les pas précédents
+  // tournaient avec les atomes dans l'ordre de création, moins favorable aux
+  // caches.
+  if(integrate.sort_every > 0)
     atom.sort(neighbor);
+
   comm.borders(atom);
 
   force->evflag = 1;
