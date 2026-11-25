@@ -57,6 +57,7 @@ Neighbor::Neighbor(int ntypes_)
   ntypes = ntypes_;
   max_totalneigh = 0;
   numneigh = NULL;
+  neighstart = NULL;
   neighbors = NULL;
   maxneighs = 100;
   nmax = 0;
@@ -89,6 +90,7 @@ Neighbor::~Neighbor()
   if(numneigh) free(numneigh);
   if(neighbors) free(neighbors);
 #endif
+  free(neighstart);
   
   if(bincount) free(bincount);
 
@@ -275,6 +277,8 @@ void Neighbor::build(Atom &atom)
     if(neighbors) free(neighbors);
 
     numneigh = (int*) malloc(nmax * sizeof(int));
+    free(neighstart);
+    neighstart = (int*) malloc(nmax * sizeof(int));
     // 4 entiers de marge : append_range écrit par paquets de 4
     neighbors = (int*) malloc(((size_t) nmax * maxneighs + 4) * sizeof(int));
 #endif
@@ -315,10 +319,16 @@ void Neighbor::build(Atom &atom)
     resize = 0;
     #pragma omp barrier
 
-    OMPFORSCHEDULE
+    /* Les listes sont rangées bout à bout dans neighbors[] : le début de
+       celle de i dépend de la longueur des précédentes. La boucle s'exécute
+       donc dans l'ordre des atomes, sur le seul thread maître. */
+    #pragma omp master
+    {
+    int offset = 0;
+
     for(int i = 0; i < nlocal; i++) {
-      int* neighptr = &neighbors[i * maxneighs];
-      /* if necessary, goto next page and add pages */
+      int* neighptr = &neighbors[offset];
+      neighstart[i] = offset;
 
       int n = 0;
 
@@ -363,18 +373,28 @@ void Neighbor::build(Atom &atom)
       /* complète la liste jusqu'au multiple de 4 suivant avec l'atome
          factice : un noyau de force vectorisé peut la parcourir par paquets
          de 4 sans traiter de reliquat. numneigh[i] reste le vrai nombre de
-         voisins. Comme maxneighs est un multiple de 4 et que n < maxneighs
-         (sinon la liste est reconstruite), on ne sort pas de la ligne de i. */
-      for(int p = n; p < ((n + 3) & ~3); p++) neighptr[p] = nall;
+         voisins. La liste suivante commence juste après. */
+      const int npad = (n + 3) & ~3;
 
+      for(int p = n; p < npad; p++) neighptr[p] = nall;
+
+      offset += npad;
+
+      /* neighbors[] est dimensionné pour maxneighs voisins par atome : si un
+         atome en a davantage, tout sera refait avec un tableau plus grand.
+         D'ici là on continue seulement pour connaître le plus grand nombre
+         de voisins, en réécrivant au début du tableau pour ne pas déborder. */
       if(n >= maxneighs) {
         resize = 1;
 
         if(n >= new_maxneighs) new_maxneighs = n;
       }
+
+      if(resize) offset = 0;
+    }
     }
 
-    // #pragma omp barrier
+    #pragma omp barrier
 
     if(resize) {
       #pragma omp master

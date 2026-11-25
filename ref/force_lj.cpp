@@ -178,7 +178,7 @@ void ForceLJ::compute_original(Atom &atom, Neighbor &neighbor, int me)
   // store force on both atoms i and j
 
   for(int i = 0; i < nlocal; i++) {
-    const int* const neighs = &neighbor.neighbors[i * neighbor.maxneighs];
+    const int* const neighs = &neighbor.neighbors[neighbor.neighstart[i]];
     const int numneigh = neighbor.numneigh[i];
     const MMD_float xtmp = x[i * PAD + 0];
     const MMD_float ytmp = x[i * PAD + 1];
@@ -257,7 +257,7 @@ void ForceLJ::compute_halfneigh(Atom &atom, Neighbor &neighbor, int me)
   MMD_float t_virial = 0;
 
   for(int i = 0; i < nlocal; i++) {
-    const int* const neighs = &neighbor.neighbors[i * neighbor.maxneighs];
+    const int* const neighs = &neighbor.neighbors[neighbor.neighstart[i]];
     const int numneighs = neighbor.numneigh[i];
     const MMD_float xtmp = x[i * PAD + 0];
     const MMD_float ytmp = x[i * PAD + 1];
@@ -363,7 +363,7 @@ void ForceLJ::compute_halfneigh_avx2(Atom &atom, Neighbor &neighbor, int me)
   __m256d v_virial = _mm256_setzero_pd();
 
   for(int i = 0; i < nlocal; i++) {
-    const int* const neighs = &neighbor.neighbors[i * neighbor.maxneighs];
+    const int* const neighs = &neighbor.neighbors[neighbor.neighstart[i]];
     const int numneighs = neighbor.numneigh[i];
     const __m256d xi = _mm256_load_pd(x + i * PAD);
 
@@ -486,7 +486,7 @@ void ForceLJ::compute_halfneigh_threaded(Atom &atom, Neighbor &neighbor, int me)
 
   OMPFORSCHEDULE
   for(int i = 0; i < nlocal; i++) {
-    const int* const neighs = &neighbor.neighbors[i * neighbor.maxneighs];
+    const int* const neighs = &neighbor.neighbors[neighbor.neighstart[i]];
     const int numneighs = neighbor.numneigh[i];
     const MMD_float xtmp = x[i * PAD + 0];
     const MMD_float ytmp = x[i * PAD + 1];
@@ -584,7 +584,7 @@ void ForceLJ::compute_fullneigh(Atom &atom, Neighbor &neighbor, int me)
 
   OMPFORSCHEDULE
   for(int i = 0; i < nlocal; i++) {
-    const int* const neighs = &neighbor.neighbors[i * neighbor.maxneighs];
+    const int* const neighs = &neighbor.neighbors[neighbor.neighstart[i]];
     const int numneighs = neighbor.numneigh[i];
     const MMD_float xtmp = x[i * PAD + 0];
     const MMD_float ytmp = x[i * PAD + 1];

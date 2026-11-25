@@ -129,7 +129,7 @@ void ForceEAM::compute_halfneigh(Atom &atom, Neighbor &neighbor, Comm &comm, int
   // loop over neighbors of my atoms
 
   for(MMD_int i = 0; i < nlocal; i++) {
-    int* neighs = &neighbor.neighbors[i * neighbor.maxneighs];
+    int* neighs = &neighbor.neighbors[neighbor.neighstart[i]];
     const int numneigh = neighbor.numneigh[i];
     const MMD_float xtmp = x[i * PAD + 0];
     const MMD_float ytmp = x[i * PAD + 1];
@@ -192,7 +192,7 @@ void ForceEAM::compute_halfneigh(Atom &atom, Neighbor &neighbor, Comm &comm, int
   // compute forces on each atom
   // loop over neighbors of my atoms
   for(MMD_int i = 0; i < nlocal; i++) {
-    int* neighs = &neighbor.neighbors[i * neighbor.maxneighs];
+    int* neighs = &neighbor.neighbors[neighbor.neighstart[i]];
     const int numneigh = neighbor.numneigh[i];
     const MMD_float xtmp = x[i * PAD + 0];
     const MMD_float ytmp = x[i * PAD + 1];
@@ -303,7 +303,7 @@ void ForceEAM::compute_fullneigh(Atom &atom, Neighbor &neighbor, Comm &comm, int
 
   OMPFORSCHEDULE
   for(MMD_int i = 0; i < nlocal; i++) {
-    int* neighs = &neighbor.neighbors[i * neighbor.maxneighs];
+    int* neighs = &neighbor.neighbors[neighbor.neighstart[i]];
     const int jnum = neighbor.numneigh[i];
     const MMD_float xtmp = x[i * PAD + 0];
     const MMD_float ytmp = x[i * PAD + 1];
@@ -367,7 +367,7 @@ void ForceEAM::compute_fullneigh(Atom &atom, Neighbor &neighbor, Comm &comm, int
 
   OMPFORSCHEDULE
   for(MMD_int i = 0; i < nlocal; i++) {
-    int* neighs = &neighbor.neighbors[i * neighbor.maxneighs];
+    int* neighs = &neighbor.neighbors[neighbor.neighstart[i]];
     const int numneigh = neighbor.numneigh[i];
     const MMD_float xtmp = x[i * PAD + 0];
     const MMD_float ytmp = x[i * PAD + 1];
