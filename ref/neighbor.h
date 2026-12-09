@@ -123,6 +123,7 @@ class Neighbor
     MMD_float bininvx, bininvy, bininvz;
 
     int resize;
+    int new_maxneighs;               // plus grand nombre de voisins vu pendant une construction à refaire
 
     MMD_float bindist(int, int, int);   // distance between binx
     int coord2bin(MMD_float, MMD_float, MMD_float);   // mapping atom coord to a bin

@@ -288,6 +288,10 @@ void Neighbor::sort_into_bins(Atom &atom)
   const int nall = atom.nlocal + atom.nghost;
   const MMD_float* const x = atom.x;
 
+  // appelée par tous les threads : réallocation et somme cumulée par le
+  // maître, copie partagée (voir plus bas)
+  #pragma omp master
+  {
   if(nall > bin_nmax) {
     bin_nmax = nall;
     free(bin_atom);
@@ -305,20 +309,13 @@ void Neighbor::sort_into_bins(Atom &atom)
     advise_huge_pages(bin_z, (bin_nmax + BIN_MARGIN) * sizeof(MMD_float));
   }
 
+  // début de chaque case (somme cumulée des effectifs), puis copie case par
+  // case, répartie entre les threads
   int s = 0;
 
   for(int b = 0; b < mbins; b++) {
-    const int* const loc_bin = &bins[b * atoms_per_bin];
     bin_start[b] = s;
-
-    for(int m = 0; m < bincount[b]; m++) {
-      const int j = loc_bin[m];
-      bin_atom[s] = j;
-      bin_x[s] = x[j * PAD + 0];
-      bin_y[s] = x[j * PAD + 1];
-      bin_z[s] = x[j * PAD + 2];
-      s++;
-    }
+    s += bincount[b];
   }
 
   bin_start[mbins] = s;
@@ -327,6 +324,22 @@ void Neighbor::sort_into_bins(Atom &atom)
   for(int m = s; m < s + BIN_MARGIN; m++) {
     bin_atom[m] = 0;
     bin_x[m] = bin_y[m] = bin_z[m] = 0.0;
+  }
+  }
+
+  #pragma omp barrier
+  #pragma omp for schedule(static)
+  for(int b = 0; b < mbins; b++) {
+    const int* const loc_bin = &bins[b * atoms_per_bin];
+    const int start = bin_start[b];
+
+    for(int m = 0; m < bincount[b]; m++) {
+      const int j = loc_bin[m];
+      bin_atom[start + m] = j;
+      bin_x[start + m] = x[j * PAD + 0];
+      bin_y[start + m] = x[j * PAD + 1];
+      bin_z[start + m] = x[j * PAD + 2];
+    }
   }
 }
 
@@ -372,7 +385,6 @@ void Neighbor::build(Atom &atom)
   binatoms(atom);
   count = 0;
 
-  #pragma omp master
   sort_into_bins(atom);
 
   #pragma omp barrier
@@ -397,22 +409,33 @@ void Neighbor::build(Atom &atom)
 
   while(resize) {
     #pragma omp barrier
-    int new_maxneighs = maxneighs;
-    resize = 0;
+    #pragma omp master
+    {
+      resize = 0;
+      new_maxneighs = maxneighs;
+    }
     #pragma omp barrier
 
     /* Les listes sont rangées bout à bout dans neighbors[] : le début de
-       celle de i dépend de la longueur des précédentes. La boucle s'exécute
-       donc dans l'ordre des atomes, sur le seul thread maître. */
-    #pragma omp master
+       celle de i dépend de la longueur des précédentes. Chaque thread traite
+       une tranche contiguë d'atomes [lo, hi) et range leurs listes bout à
+       bout à partir de neighbors[lo * maxneighs], une zone qui ne peut pas
+       chevaucher celle du thread suivant (neighbors[] a la place de
+       maxneighs voisins par atome). À un thread : lo = 0, rien ne change. */
     {
-    int offset = 0;
+    const int nthreads = omp_get_num_threads();
+    const int tid = omp_get_thread_num();
+    const int lo = (int)((long) nlocal * tid / nthreads);
+    const int hi = (int)((long) nlocal * (tid + 1) / nthreads);
+    const int region = lo * maxneighs;
+    int offset = region;
+    int my_resize = 0, my_maxneighs = maxneighs;
 #ifdef NEIGHBOR_AVX2
     std::vector<int> chunk_start(256), chunk_valid(256);
     int chunk_bin = -1, nchunks = 0;
 #endif
 
-    for(int i = 0; i < nlocal; i++) {
+    for(int i = lo; i < hi; i++) {
       int* neighptr = &neighbors[offset];
       neighstart[i] = offset;
 
@@ -501,12 +524,21 @@ void Neighbor::build(Atom &atom)
          D'ici là on continue seulement pour connaître le plus grand nombre
          de voisins, en réécrivant au début du tableau pour ne pas déborder. */
       if(n >= maxneighs) {
-        resize = 1;
+        my_resize = 1;
 
-        if(n >= new_maxneighs) new_maxneighs = n;
+        if(n >= my_maxneighs) my_maxneighs = n;
       }
 
-      if(resize) offset = 0;
+      if(my_resize) offset = region;
+    }
+
+    if(my_resize) {
+      #pragma omp critical
+      {
+        resize = 1;
+
+        if(my_maxneighs > new_maxneighs) new_maxneighs = my_maxneighs;
+      }
     }
     }
 
