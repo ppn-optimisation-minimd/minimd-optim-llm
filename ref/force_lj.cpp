@@ -437,8 +437,9 @@ void ForceLJ::compute_halfneigh_avx2(Atom &atom, const int* list, const int* sta
   for(int i = 0; i < (nall + 1) * PAD; i++) f[i] = 0.0;
 
   const __m256d cutsq = _mm256_set1_pd(cutforcesq[0]);
-  const __m256d sig6 = _mm256_set1_pd(sigma6[0]);
-  const __m256d eps48 = _mm256_set1_pd(48.0 * epsilon[0]);
+  const double sigma2_0 = cbrt(sigma6[0]);
+  const __m256d sig2 = _mm256_set1_pd(sigma2_0);
+  const __m256d eps48s = _mm256_set1_pd(48.0 * epsilon[0] / sigma2_0);
   const __m256d eps4 = _mm256_set1_pd(4.0 * epsilon[0]);
   const __m256d one = _mm256_set1_pd(1.0);
   const __m256d half = _mm256_set1_pd(0.5);
@@ -502,11 +503,14 @@ void ForceLJ::compute_halfneigh_avx2(Atom &atom, const int* list, const int* sta
 
       // masque : tous les bits à 1 pour les voisins sous le rayon de coupure
       const __m256d in_cutoff = _mm256_cmp_pd(rsq, cutsq, _CMP_LT_OQ);
-      const __m256d sr2 = _mm256_div_pd(one, rsq);
-      const __m256d sr6 = _mm256_mul_pd(_mm256_mul_pd(_mm256_mul_pd(sr2, sr2), sr2), sig6);
+      // sigma^2 au numérateur : sr2s = sigma^2/r^2, sr6 = sr2s^3 (une
+      // multiplication de moins) ; 1/r^2 = sr2s / sigma^2 est replié dans
+      // la constante eps48s = 48 epsilon / sigma^2
+      const __m256d sr2s = _mm256_div_pd(sig2, rsq);
+      const __m256d sr6 = _mm256_mul_pd(_mm256_mul_pd(sr2s, sr2s), sr2s);
       // force = 48 epsilon sr6 (sr6 - 0,5) sr2, annulée hors du rayon de coupure
       const __m256d force = _mm256_and_pd(in_cutoff,
-                              _mm256_mul_pd(_mm256_mul_pd(eps48, sr6), _mm256_mul_pd(_mm256_sub_pd(sr6, half), sr2)));
+                              _mm256_mul_pd(_mm256_mul_pd(sr6, _mm256_sub_pd(sr6, half)), _mm256_mul_pd(eps48s, sr2s)));
 
       fxi = _mm256_fmadd_pd(delx, force, fxi);
       fyi = _mm256_fmadd_pd(dely, force, fyi);
