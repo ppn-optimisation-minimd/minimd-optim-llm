@@ -42,6 +42,11 @@
 #define NEIGH_PREFETCH 256
 #define NEIGH_MARGIN (NEIGH_PREFETCH + 8)
 
+// Nombre d'entiers que la construction peut écrire au-delà du nombre de
+// voisins d'un atome (append_chunks écrit par paquets de 8) : une liste doit
+// tenir, avec cette avance, dans les maxneighs emplacements de son atome.
+#define NEIGH_WRITE_AHEAD 8
+
 class Neighbor
 {
   public:

@@ -109,6 +109,23 @@ void ForceLJ::compute(Atom &atom, Neighbor &neighbor, Comm &comm, int me)
 
   const bool uniform = uniform_parameters();
 
+#ifdef LJ_PRUNE
+  {
+    // l'élagage n'existe que dans le noyau AVX2 des demi-listes, à un thread
+    static bool prevenu = false;
+#ifdef LJ_HALFNEIGH_AVX2
+    const bool elagage_possible = neighbor.halfneigh == 1 && threads->omp_num_threads == 1 && uniform;
+#else
+    const bool elagage_possible = false;
+#endif
+
+    if(!elagage_possible && !prevenu) {
+      prevenu = true;
+      if(me == 0) printf("# LJ_PRUNE : elagage inactif dans cette configuration (calcul habituel, sans elagage)\n");
+    }
+  }
+#endif
+
   if(neighbor.halfneigh) {
     if(threads->omp_num_threads > 1) {
       if(evflag) {
@@ -134,6 +151,8 @@ void ForceLJ::compute(Atom &atom, Neighbor &neighbor, Comm &comm, int me)
         prune_read = true;
         if(const char* s = getenv("MINIMD_PRUNE_EVERY")) prune_every = atoi(s);
         if(const char* s = getenv("MINIMD_PRUNE_DELTA")) prune_delta = atof(s);
+        if(prune_every < 1) prune_every = 1;       // 1 : liste réduite refaite à chaque calcul
+        if(!(prune_delta >= 0.0)) prune_delta = 0.0;
         if(me == 0) printf("# LJ_PRUNE : elagage tous les %d calculs, marge %g\n", prune_every, prune_delta);
       }
 

@@ -32,6 +32,7 @@
 #include "stdio.h"
 #include "stdlib.h"
 #include <vector>
+#include <climits>
 
 #include "neighbor.h"
 #include "openmp.h"
@@ -419,14 +420,29 @@ void Neighbor::build(Atom &atom)
     /* Les listes sont rangées bout à bout dans neighbors[] : le début de
        celle de i dépend de la longueur des précédentes. Chaque thread traite
        une tranche contiguë d'atomes [lo, hi) et range leurs listes bout à
-       bout à partir de neighbors[lo * maxneighs], une zone qui ne peut pas
-       chevaucher celle du thread suivant (neighbors[] a la place de
-       maxneighs voisins par atome). À un thread : lo = 0, rien ne change. */
+       bout dans la zone neighbors[lo * maxneighs] à neighbors[hi * maxneighs].
+       À un thread : lo = 0, rien ne change.
+       Pour que les zones de deux threads ne se chevauchent pas, aucune
+       écriture ne doit dépasser maxneighs emplacements par atome. Or
+       append_chunks écrit toujours 8 entiers à partir de neighptr + n : un
+       atome qui finit avec n voisins écrit jusqu'à neighptr[n + 7]. On exige
+       donc n + NEIGH_WRITE_AHEAD <= maxneighs pour chaque atome, sinon tout
+       est refait avec un tableau plus grand (correctif de v13 : avant, une
+       tranche d'atomes à 97-99 voisins pour maxneighs = 100 écrasait en
+       silence le début de la zone du thread suivant). */
     {
     const int nthreads = omp_get_num_threads();
     const int tid = omp_get_thread_num();
     const int lo = (int)((long) nlocal * tid / nthreads);
     const int hi = (int)((long) nlocal * (tid + 1) / nthreads);
+
+    if((long) hi * maxneighs + NEIGH_MARGIN > (long) INT_MAX) {
+      // neighstart[] est en int : au-delà, les débuts de liste débordent
+      fprintf(stderr, "Neighbor::build : trop d'atomes par processus (%d) pour %d voisins par atome\n",
+              nlocal, maxneighs);
+      exit(1);
+    }
+
     const int region = lo * maxneighs;
     int offset = region;
     int my_resize = 0, my_maxneighs = maxneighs;
@@ -519,14 +535,15 @@ void Neighbor::build(Atom &atom)
 
       offset += npad;
 
-      /* neighbors[] est dimensionné pour maxneighs voisins par atome : si un
-         atome en a davantage, tout sera refait avec un tableau plus grand.
-         D'ici là on continue seulement pour connaître le plus grand nombre
-         de voisins, en réécrivant au début du tableau pour ne pas déborder. */
-      if(n >= maxneighs) {
+      /* neighbors[] est dimensionné pour maxneighs voisins par atome, en
+         comptant les écritures en avance de append_chunks (voir plus haut) :
+         sinon, tout sera refait avec un tableau plus grand. D'ici là on
+         continue seulement pour connaître le plus grand nombre de voisins,
+         en réécrivant au début de la zone du thread. */
+      if(n + NEIGH_WRITE_AHEAD > maxneighs) {
         my_resize = 1;
 
-        if(n >= my_maxneighs) my_maxneighs = n;
+        if(n + NEIGH_WRITE_AHEAD > my_maxneighs) my_maxneighs = n + NEIGH_WRITE_AHEAD;
       }
 
       if(my_resize) offset = region;
