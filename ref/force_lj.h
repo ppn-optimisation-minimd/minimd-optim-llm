@@ -67,7 +67,7 @@ class ForceLJ : Force
     size_t in_cap = 0;
     int in_nmax = 0;
     int prune_every = 5;
-    double prune_delta = 0.05;
+    double prune_delta = 0.1;
     int prune_counter = 0;
     int last_build = -1;
     bool prune_read = false;
