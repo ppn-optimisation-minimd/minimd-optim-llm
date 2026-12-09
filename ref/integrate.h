@@ -54,6 +54,7 @@ class Integrate
     void setup();
     void initialIntegrate();
     void finalIntegrate();
+    void finalInitialIntegrate();
     void run(Atom &, Force*, Neighbor &, Comm &, Thermo &, Timer &);
 
     ThreadData* threads;

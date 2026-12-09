@@ -1,0 +1,149 @@
+Tu vas analyser puis optimiser les performances séquentielles de miniMD, une mini-application de dynamique moléculaire, en t'appuyant sur le profileur MAQAO. Le dépôt est ton répertoire courant. La tâche est longue et tu la mènes seul jusqu'au bout : personne ne répondra à tes questions pendant que tu travailles. Quand un choix se présente, fais le plus raisonnable, note-le, et continue.
+
+## À quoi sert ce travail
+
+C'est un projet de master en calcul haute performance. Le groupe étudie ce qu'un LLM sait faire pour optimiser un code de dynamique moléculaire quand il dispose de MAQAO, et ce qu'il faudrait améliorer dans MAQAO pour qu'un humain arrive au même résultat sans LLM.
+
+Ce qui se passera après toi explique les exigences :
+
+- Des étudiants optimisent le même code à la main, de leur côté. Ton résultat sera comparé au leur, avec les mêmes mesures. Il faut donc que tes chiffres soient comparables aux leurs et reproductibles par eux.
+- Ils devront expliquer chacune de tes optimisations dans un rapport et à l'oral. Une optimisation qu'on ne peut pas expliquer ni rattacher à une mesure ne leur sert à rien.
+- Ils écriront ensuite, sans LLM, une discussion sur ce que MAQAO apporte et ce qui lui manque. Ta trace est leur matière première : pour chaque décision, ils ont besoin de savoir quelle information de MAQAO t'y a conduit, ou que MAQAO ne la donnait pas.
+- Un résultat négatif documenté (une piste essayée, mesurée, abandonnée) a autant de valeur pour eux qu'un gain.
+
+## Objectif
+
+Réduire autant que possible le temps de la boucle de simulation de miniMD `ref`, à un processus et un seul thread, sur cette machine, sans changer ce que le programme calcule.
+
+Pour l'instant, le groupe ne vise que l'exécution à un processus et un thread. Le multi-thread et le multi-processus seront traités plus tard, dans un autre travail : tu n'as ni à les optimiser, ni à les préserver, ni à les tester. Le programme continue de se compiler avec `mpicxx` et de se lancer avec `mpirun -np 1`, comme dans les mesures du groupe.
+
+Le temps visé est `t_total` de la ligne `PERF_SUMMARY`, qui ne couvre que les itérations. L'initialisation se mesure à part et passe après : ne t'en occupe que si elle devient gênante.
+
+Ne t'arrête pas au premier gain. Continue tant que MAQAO ou tes mesures désignent une piste dont le gain attendu dépasse le bruit de mesure.
+
+## Ce dont tu disposes
+
+- `optim-llm/ref/` : le code de miniMD `ref` à optimiser. C'est un dépôt git à part (sous-module), sur la branche `claude-fable-5`. C'est le seul code que tu modifies.
+- `baseline/ref/` : le même code, d'origine, en lecture seule. Il te sert de référence.
+- `launcher/in.param_analyse.miniMD` : le fichier d'entrée des mesures du groupe.
+- `maqao` (version 2026.1.0), dans le `PATH`.
+- GCC 16 et Open MPI 5 (`mpicxx`, `mpirun`), clang et LLVM (`llvm-mca`), `perf`, `valgrind`, `objdump`, `gdb`, `gprof`, `hyperfine`, `turbostat`, `taskset`, Python 3 avec numpy, pandas et matplotlib. Tu n'as pas `sudo`. S'il te manque un outil, fais sans et dis-le dans le compte rendu. Pour les options d'un outil ou d'un compilateur, fie-toi à sa documentation (`--help`, `man`) et à ce que tu mesures plutôt qu'à ta mémoire.
+- Les cours de l'étudiant, en PDF (`pdftotext` est installé) : `<dossier personnel>/lecture2.pdf` (caches, AoS/SoA, compilation), `lecture4.pdf` (méthodologie de mesure et profilage), `lecture5.pdf` (localité, blocage, roofline). Tu peux les consulter pour employer le même vocabulaire.
+
+miniMD se compile avec `make openmpi` dans son dossier `ref/` et produit `miniMD_openmpi`. Il se lance ainsi :
+`mpirun -np 1 <chemin>/miniMD_openmpi -i launcher/in.param_analyse.miniMD -s 100`
+C'est le **cas du groupe** : 4 millions d'atomes, 20 pas, une quinzaine de secondes de simulation avec le code d'origine.
+
+## La machine
+
+- Intel Core Ultra 9 275HX (Arrow Lake), portable, 30 Go de mémoire. Jeux d'instructions : AVX2 et FMA, pas d'AVX-512.
+- Processeur hybride : les CPU 0 à 7 sont des cœurs performants, les CPU 8 à 23 des cœurs efficients, nettement plus lents. `mpirun -np 1` lie le processus au cœur 0. Vérifie à chaque série que tes mesures tournent bien sur un cœur performant, toujours le même.
+- MAQAO ne connaît pas ce processeur. Passe-lui `--uarch=RAPTOR_LAKE` ; le message « Current model is not handled (0xc6) » est attendu et sans conséquence.
+- Commande ONE-View du groupe :
+  `maqao oneview -R1 --uarch=RAPTOR_LAKE --mpi-command="mpirun -np 1" --xp=<dossier> --show-program-output -- <binaire> -i launcher/in.param_analyse.miniMD -s 100`
+  Le dossier d'expérience contient le rapport HTML et des fichiers texte (CSV sous `shared/`, sorties de CQA) : ce sont eux que tu exploites. `maqao lprof` et `maqao cqa` s'utilisent aussi seuls.
+- MAQAO recopie toutes les variables d'environnement dans ses rapports. Avant chaque lancement, retire de l'environnement toute variable dont le nom contient `API_KEY`, `TOKEN` ou `SECRET`.
+
+## Où tu écris
+
+- `optim-llm/ref/` : le code optimisé. Fais un commit local par optimisation retenue, avec un message qui dit ce qui change et le gain mesuré. Ne pousse rien.
+- `llm/claude-fable-5/etape5/` : tes documents (plan, analyses, journal, scripts, mesures brutes, extraits texte de MAQAO, compte rendu).
+- `results/optim-llm/claude-fable-5/` : tout ce qui est volumineux ou jetable (dossiers d'expérience MAQAO, binaires de référence, répertoires d'exécution). miniMD écrit des fichiers YAML dans le répertoire courant : lance-le depuis un sous-dossier d'ici.
+
+Rien ailleurs. Ne fais aucun commit dans le dépôt principal.
+
+Ce que tu ne lis pas, pour que ton travail reste indépendant de celui des autres : le reste de `llm/`, `optim-group/`, `generation_miniApp/`, `miniapp-llm/`, les autres variantes de miniMD (`kokkos`, `target`, `mpi-spec`), les autres branches git, et les rapports MAQAO déjà présents sous `results/baseline/`. Tu produis tes propres rapports.
+
+## Ce qui ne doit pas changer
+
+- **Les résultats.** Avec les mêmes options, le code optimisé affiche les mêmes T, U et P que le code d'origine : identiques à l'affichage au pas 0, et à 1e-6 près en relatif aux pas suivants. Sur le cas du groupe, attends-toi à l'identité à l'affichage. Réordonner des opérations flottantes est admis ; approximer la physique ne l'est pas : pas de simple précision, pas d'inverse ou de racine approchés, pas de potentiel tabulé à la place du calcul.
+- **L'interface.** Mêmes options de ligne de commande, mêmes valeurs par défaut, mêmes fichiers d'entrée, mêmes sorties.
+- **Le périmètre à un processus et un thread.** Tout ce que miniMD `ref` fait dans cette configuration doit continuer à fonctionner : Lennard-Jones et EAM, listes de voisins complètes ou demi-listes, les autres options. Une optimisation qui casse l'exécution à plusieurs threads ou à plusieurs processus est admise, puisque ce n'est pas l'objectif actuel ; note-la simplement, pour que le groupe sache ce qu'il faudra reprendre au second semestre.
+- **La portabilité.** Les camarades compilent sur d'autres machines, dont un Mac ARM. Du code spécifique à AVX2 (intrinsèques) est permis à condition d'être isolé derrière une garde de compilation, avec un chemin portable conservé et testé.
+
+Le code d'origine a peut-être lui-même des défauts sur certaines combinaisons d'options. Si la référence échoue ou donne un résultat absurde sur un cas, note-le et écarte ce cas : ce n'est pas à toi de le corriger ici.
+
+## Mesurer
+
+Les mesures sur un portable sont bruitées (fréquence variable, échauffement, cœurs hybrides). Une optimisation ne vaut que si son gain dépasse ce bruit.
+
+- **Référence.** Construis une fois le binaire de référence à partir de `baseline/ref/`, dans une copie, avec exactement les options de `optim-llm/ref/Makefile.openmpi` au commit de départ. Ce sont les « options du groupe ». Ne compare jamais à un chiffre mesuré un autre jour : remesure la référence dans la même série que le candidat.
+- **Séries.** Alterne référence et candidat (A, B, A, B…) pour que la dérive thermique touche les deux. Au moins 5 exécutions de chaque, après une exécution de chauffe. Donne la médiane, la moyenne, l'écart-type et le coefficient de variation. Un gain inférieur à deux fois le coefficient de variation est « non concluant ».
+- **Grandeurs.** `t_total`, `t_force`, `t_neigh`, `t_comm` et `t_other` de la ligne `PERF_SUMMARY` ; le temps d'initialisation (temps d'horloge du processus moins `t_total`) ; la mémoire maximale.
+- **Cas.** Le cas du groupe, pour rester comparable aux mesures des étudiants. Quand le code optimisé y passe sous 10 secondes, ajoute un **cas long** (`-n 60`, mêmes autres options) : l'encadrant demande des exécutions de plusieurs dizaines de secondes, 10 secondes étant un minimum strict.
+- **Calme.** N'exécute rien d'autre de lourd pendant une série, et jamais deux mesures en même temps.
+
+Écris un script qui rejoue une série et enregistre les valeurs brutes dans un fichier CSV. Les étudiants doivent pouvoir le relancer.
+
+## Vérifier
+
+Écris un script de non-régression qui compare le code optimisé à la référence, avec les mêmes options, et sort avec un code de retour non nul si un cas échoue. Au minimum :
+
+- le cas du groupe ;
+- un cas court Lennard-Jones (`-s 20 -n 200`) : seul, avec `--half_neigh 0`, avec `-gn 0` ;
+- un cas EAM (`-i in.eam.miniMD -s 20 -n 100`, avec `Cu_u6.eam` dans le répertoire courant) ;
+- une compilation et un cas court sans AVX2 (`-march=x86-64`), pour le chemin portable.
+
+Tous les cas tournent avec `mpirun -np 1` et un thread.
+
+Lance ce script après chaque modification, avant de mesurer. Une optimisation qui ne le passe pas n'est pas mesurée.
+
+## Déroulement
+
+Commence par écrire ton plan dans `llm/claude-fable-5/etape5/PLAN.md` et tiens-le à jour après chaque étape. La session sera longue et son début peut être résumé en cours de route : ce fichier et ton journal sont ce qui te permet de reprendre sans rien perdre.
+
+### Phase A — analyse à partir du code et d'un simple profil
+
+Tu ne disposes que du code source et d'un profil qui dit où passe le temps, par fonction et par boucle : `maqao lprof` ou `perf record`. Pas de CQA, pas de rapport ONE-View, pas de compteurs matériels, pas de lecture d'assembleur.
+
+Rédige `analyse_A.md` : où passe le temps, pourquoi selon toi, et une liste classée d'optimisations possibles, chacune avec le gain que tu en attends (raisonne avec la loi d'Amdahl) et ta confiance. Ce fichier est figé une fois la phase B commencée : ne le retouche plus.
+
+### Phase B — analyse avec le rapport MAQAO complet
+
+Lance ONE-View sur le code d'origine et exploite tout le rapport : métriques globales, CQA par boucle (vectorisation, gains potentiels annoncés, chemins, accès mémoire), fonctions et boucles, options de compilation.
+
+Rédige `analyse_B.md` : ce que le rapport complet confirme, ajoute, contredit ou reclasse par rapport à l'analyse A, en citant à chaque fois la métrique ou le conseil de MAQAO en cause, avec sa valeur. Termine par la liste classée révisée.
+
+### Phase C — optimisation itérative
+
+Une modification à la fois. Pour chaque itération, dans `JOURNAL.md` :
+
+1. **Indice** : ce qui désigne cette piste. Si c'est MAQAO, la métrique exacte, sa valeur et la boucle concernée (fichier et lignes). Si MAQAO ne l'indiquait pas, dis par quel autre moyen tu l'as trouvée (`perf stat`, lecture de l'assembleur, `llvm-mca`, cachegrind, raisonnement sur le code).
+2. **Hypothèse** : pourquoi ce serait plus rapide, et le gain attendu.
+3. **Modification** : ce que tu as changé, en quelques lignes.
+4. **Vérification** : résultat du script de non-régression.
+5. **Mesure** : la série référence contre candidat, et contre la version retenue précédente.
+6. **Contrôle MAQAO** : relance MAQAO et dis si la métrique visée a bougé comme prévu.
+7. **Décision** : retenue (avec le commit) ou abandonnée (annule la modification), et pourquoi.
+
+Suis la démarche du cours : où passe le temps, pourquoi (densité de calcul, accès mémoire, défauts de cache, branchements mal prédits, efficacité de la vectorisation), puis quoi changer, y compris l'algorithme ou la structure des données si c'est là qu'est le gain. Revois ta liste après chaque itération : le profil change quand un point chaud disparaît.
+
+Conserve, pour chaque version retenue, les extraits texte de MAQAO utiles à la comparaison (métriques globales, boucles, fonctions), jamais les pages d'environnement.
+
+Arrête-toi quand plus aucune piste n'a de gain attendu supérieur au bruit, ou après trois itérations consécutives sans gain alors que tu as fait le tour des pistes restantes.
+
+### Phase D — options de compilation libres
+
+Jusqu'ici tout se mesure avec les options du groupe, qui interdisent notamment l'inlining pour que MAQAO attribue le temps aux bonnes fonctions. Sur le code d'origine et sur ta version finale, cherche maintenant les meilleures options : inlining, déroulage, LTO, PGO, clang à la place de GCC, ou autre. Ce second jeu de mesures est présenté à part, pour séparer ce qui vient du code de ce qui vient du compilateur.
+
+### Avant de finir
+
+Relis le code modifié comme le ferait un étudiant qui doit l'expliquer : commentaires exacts, pas de code mort, pas de reste d'expérience abandonnée. Relance la non-régression et une série de mesures finale sur la version livrée.
+
+## Compte rendu
+
+Écris `RAPPORT.md` dans ton dossier, et donne-le aussi comme dernier message. Il sera lu par des étudiants qui n'ont pas suivi ton travail. Dans cet ordre :
+
+1. Le résultat en trois phrases : gain obtenu sur `t_total`, avec les options du groupe puis avec les options libres, et ce qui l'explique principalement.
+2. Les conditions de mesure : machine, cœur utilisé, options de compilation, cas, nombre d'exécutions, bruit observé.
+3. Un tableau des quatre combinaisons, code d'origine ou optimisé, options du groupe ou libres : `t_total`, `t_force`, `t_neigh`, initialisation, mémoire, avec écart-type.
+4. Un tableau des itérations dans l'ordre, retenues et abandonnées : piste, indice (MAQAO ou autre), gain attendu, gain mesuré, décision.
+5. Pour chaque optimisation retenue, une explication qu'un étudiant de master peut reprendre : le problème, le changement, pourquoi c'est plus rapide. Quand la technique ne figure pas dans un cours de base (LTO, PGO, `restrict`, intrinsèques, par exemple), explique-la en une phrase.
+6. Ce que MAQAO t'a apporté, pièce par pièce : quelles métriques ou conseils t'ont mené à un gain, lesquels étaient trompeurs ou inutilisables, et quelles informations t'ont manqué et que tu as dû chercher avec un autre outil. Reste factuel : la discussion est le travail des étudiants.
+7. La comparaison des analyses A et B : ce que le rapport complet a changé à ton diagnostic.
+8. Ce qui reste à gagner selon toi, et ce que tu n'as pas essayé.
+9. Les limites : ce que tu n'as pas vérifié, les cas écartés, les mesures non concluantes, et la liste des modifications qui cassent ou risquent de casser l'exécution à plusieurs threads ou à plusieurs processus.
+
+Joins un graphique du temps par version retenue, lisible seul (axes, unités, conditions de mesure dans le titre ou la légende), avec le script et les données qui le produisent.
+
+Distingue partout ce que tu as mesuré de ce que tu supposes. Fais tout toi-même, sans déléguer à des sous-agents : le projet doit pouvoir attribuer ce travail à un seul modèle.

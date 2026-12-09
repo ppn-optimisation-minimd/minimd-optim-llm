@@ -43,28 +43,42 @@ void Integrate::setup()
   dtforce = 0.5 * dt;
 }
 
+// Les deux boucles d'intégration parcourent les tableaux "à plat" : PAD réels
+// par atome, sans distinguer x, y, z. Avec PAD = 4, le 4e réel de chaque atome
+// vaut 0 dans v et dans f ; il le reste (0 + dtforce * 0), et celui de x n'est
+// pas modifié (x + dt * 0). Écrites composante par composante (3 sur 4), ces
+// boucles étaient mal vectorisées (MAQAO : efficacité 73,6 % au lieu de 100 %).
+
 void Integrate::initialIntegrate()
 {
   OMPFORSCHEDULE
-  for(MMD_int i = 0; i < nlocal; i++) {
-    v[i * PAD + 0] += dtforce * f[i * PAD + 0];
-    v[i * PAD + 1] += dtforce * f[i * PAD + 1];
-    v[i * PAD + 2] += dtforce * f[i * PAD + 2];
-    x[i * PAD + 0] += dt * v[i * PAD + 0];
-    x[i * PAD + 1] += dt * v[i * PAD + 1];
-    x[i * PAD + 2] += dt * v[i * PAD + 2];
+  for(MMD_int i = 0; i < nlocal * PAD; i++) {
+    v[i] += dtforce * f[i];
+    x[i] += dt * v[i];
   }
 }
 
 void Integrate::finalIntegrate()
 {
   OMPFORSCHEDULE
-  for(MMD_int i = 0; i < nlocal; i++) {
-    v[i * PAD + 0] += dtforce * f[i * PAD + 0];
-    v[i * PAD + 1] += dtforce * f[i * PAD + 1];
-    v[i * PAD + 2] += dtforce * f[i * PAD + 2];
+  for(MMD_int i = 0; i < nlocal * PAD; i++) {
+    v[i] += dtforce * f[i];
   }
 
+}
+
+// finalIntegrate du pas courant suivi de initialIntegrate du pas suivant, en
+// un seul passage : les deux utilisent les mêmes forces, et rien ne lit les
+// vitesses entre les deux quand le pas courant n'affiche pas T, U, P. On lit
+// et on écrit ainsi les tableaux v et f une fois de moins par pas.
+void Integrate::finalInitialIntegrate()
+{
+  OMPFORSCHEDULE
+  for(MMD_int i = 0; i < nlocal * PAD; i++) {
+    v[i] += dtforce * f[i];
+    v[i] += dtforce * f[i];
+    x[i] += dt * v[i];
+  }
 }
 
 void Integrate::run(Atom &atom, Force* force, Neighbor &neighbor,
@@ -84,6 +98,7 @@ void Integrate::run(Atom &atom, Force* force, Neighbor &neighbor,
   #pragma omp parallel private(i,n)
   {
     int next_sort = sort_every>0?sort_every:ntimes+1;
+    bool initial_done = false;   // vrai si initialIntegrate du pas a déjà été fait à la fin du pas précédent
 
     for(n = 0; n < ntimes; n++) {
 
@@ -95,7 +110,7 @@ void Integrate::run(Atom &atom, Force* force, Neighbor &neighbor,
       xold = atom.xold;
       nlocal = atom.nlocal;
 
-      initialIntegrate();
+      if(!initial_done) initialIntegrate();
 
       #pragma omp master
       timer.stamp();
@@ -198,7 +213,19 @@ void Integrate::run(Atom &atom, Force* force, Neighbor &neighbor,
 
       #pragma omp barrier
 
-      finalIntegrate();
+      // Dernier pas, ou pas où T, U, P sont calculés à partir des vitesses :
+      // demi-pas final seul. Sinon on enchaîne tout de suite le demi-pas
+      // initial du pas suivant.
+      const bool thermo_step = thermo.nstat && ((n + 1) % thermo.nstat == 0);
+
+      if(n + 1 == ntimes || thermo_step) {
+        finalIntegrate();
+        initial_done = false;
+      } else {
+        x = atom.x;
+        finalInitialIntegrate();
+        initial_done = true;
+      }
 
       if(thermo.nstat) thermo.compute(n + 1, atom, neighbor, force, timer, comm);
 
