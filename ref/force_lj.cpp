@@ -32,6 +32,7 @@
 #include "stdio.h"
 #include "math.h"
 #include "force_lj.h"
+#include <stdlib.h>
 #include "openmp.h"
 
 #ifndef VECTORLENGTH
@@ -121,12 +122,74 @@ void ForceLJ::compute(Atom &atom, Neighbor &neighbor, Comm &comm, int me)
 
 #ifdef LJ_HALFNEIGH_AVX2
     if(uniform) {
-      switch((evflag ? 2 : 0) + (neighbor.ghost_newton ? 1 : 0)) {
-        case 0: return compute_halfneigh_avx2<0, 0>(atom, neighbor, me);
-        case 1: return compute_halfneigh_avx2<0, 1>(atom, neighbor, me);
-        case 2: return compute_halfneigh_avx2<1, 0>(atom, neighbor, me);
-        default: return compute_halfneigh_avx2<1, 1>(atom, neighbor, me);
+#ifdef LJ_PRUNE
+      // Variante tolérante : élagage de la liste. Au premier calcul après une
+      // construction, puis tous les prune_every calculs, le noyau parcourt
+      // la liste complète et recopie au passage dans in_neighbors les
+      // voisins à moins de r_c + prune_delta ; les autres calculs parcourent
+      // cette liste réduite. Une paire qui passe de plus de r_c + prune_delta
+      // à moins de r_c entre deux élagages est ignorée jusqu'au suivant : les
+      // résultats ne sont plus identiques à miniMD (seuil toléré : 1 %).
+      if(!prune_read) {
+        prune_read = true;
+        if(const char* s = getenv("MINIMD_PRUNE_EVERY")) prune_every = atoi(s);
+        if(const char* s = getenv("MINIMD_PRUNE_DELTA")) prune_delta = atof(s);
+        if(me == 0) printf("# LJ_PRUNE : elagage tous les %d calculs, marge %g\n", prune_every, prune_delta);
       }
+
+      if(neighbor.ncalls != last_build) {
+        last_build = neighbor.ncalls;
+        prune_counter = 0;
+      }
+
+      const int nlocal = atom.nlocal;
+      const int nall = atom.nlocal + atom.nghost;
+      const int prune = (prune_counter % prune_every) == 0;
+      prune_counter++;
+
+      if(prune) {
+        // capacité : la liste complète utilise neighstart[nlocal-1] + longueur
+        // complétée de la dernière liste (un seul thread : listes bout à bout)
+        const size_t used = nlocal ? (size_t) neighbor.neighstart[nlocal - 1] + ((neighbor.numneigh[nlocal - 1] + 3) & ~3) : 0;
+
+        if(used + NEIGH_MARGIN > in_cap) {
+          free(in_neighbors);
+          in_cap = (size_t)((used + NEIGH_MARGIN) * 1.1);
+          in_neighbors = (int*) malloc(in_cap * sizeof(int));
+          for(size_t m = 0; m < in_cap; m++) in_neighbors[m] = 0;
+        }
+
+        if(nlocal > in_nmax) {
+          free(in_start);
+          free(in_num);
+          in_nmax = nlocal;
+          in_start = (int*) malloc(in_nmax * sizeof(int));
+          in_num = (int*) malloc(in_nmax * sizeof(int));
+        }
+
+        switch((evflag ? 2 : 0) + (neighbor.ghost_newton ? 1 : 0)) {
+          case 0: return compute_halfneigh_avx2<0, 0, 1>(atom, neighbor.neighbors, neighbor.neighstart, neighbor.numneigh, nall);
+          case 1: return compute_halfneigh_avx2<0, 1, 1>(atom, neighbor.neighbors, neighbor.neighstart, neighbor.numneigh, nall);
+          case 2: return compute_halfneigh_avx2<1, 0, 1>(atom, neighbor.neighbors, neighbor.neighstart, neighbor.numneigh, nall);
+          default: return compute_halfneigh_avx2<1, 1, 1>(atom, neighbor.neighbors, neighbor.neighstart, neighbor.numneigh, nall);
+        }
+      }
+
+      switch((evflag ? 2 : 0) + (neighbor.ghost_newton ? 1 : 0)) {
+        case 0: return compute_halfneigh_avx2<0, 0, 0>(atom, in_neighbors, in_start, in_num, nall);
+        case 1: return compute_halfneigh_avx2<0, 1, 0>(atom, in_neighbors, in_start, in_num, nall);
+        case 2: return compute_halfneigh_avx2<1, 0, 0>(atom, in_neighbors, in_start, in_num, nall);
+        default: return compute_halfneigh_avx2<1, 1, 0>(atom, in_neighbors, in_start, in_num, nall);
+      }
+#else
+      const int nall = atom.nlocal + atom.nghost;
+      switch((evflag ? 2 : 0) + (neighbor.ghost_newton ? 1 : 0)) {
+        case 0: return compute_halfneigh_avx2<0, 0, 0>(atom, neighbor.neighbors, neighbor.neighstart, neighbor.numneigh, nall);
+        case 1: return compute_halfneigh_avx2<0, 1, 0>(atom, neighbor.neighbors, neighbor.neighstart, neighbor.numneigh, nall);
+        case 2: return compute_halfneigh_avx2<1, 0, 0>(atom, neighbor.neighbors, neighbor.neighstart, neighbor.numneigh, nall);
+        default: return compute_halfneigh_avx2<1, 1, 0>(atom, neighbor.neighbors, neighbor.neighstart, neighbor.numneigh, nall);
+      }
+#endif
     }
 #endif
 
@@ -319,6 +382,27 @@ void ForceLJ::compute_halfneigh(Atom &atom, Neighbor &neighbor, int me)
 
 #ifdef LJ_HALFNEIGH_AVX2
 // somme des 4 éléments d'un vecteur
+// compress4[m] : octets à recopier pour tasser en tête ceux des 4 entiers
+// dont le bit est à 1 dans m (élagage, variante -DLJ_PRUNE)
+alignas(16) static const unsigned char compress4[16][16] = {
+  {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+  {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+  {4, 5, 6, 7, 0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15},
+  {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+  {8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15},
+  {0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15},
+  {4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 12, 13, 14, 15},
+  {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+  {12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+  {0, 1, 2, 3, 12, 13, 14, 15, 4, 5, 6, 7, 8, 9, 10, 11},
+  {4, 5, 6, 7, 12, 13, 14, 15, 0, 1, 2, 3, 8, 9, 10, 11},
+  {0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 8, 9, 10, 11},
+  {8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7},
+  {0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 4, 5, 6, 7},
+  {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3},
+  {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+};
+
 static inline double hsum256(__m256d v)
 {
   const __m128d s = _mm_add_pd(_mm256_castpd256_pd128(v), _mm256_extractf128_pd(v, 1));
@@ -340,11 +424,12 @@ static inline double hsum256(__m256d v)
 //  -pas de boucle de reliquat : Neighbor::build complète chaque liste à un
 //     multiple de 4 avec un atome factice très éloigné, dont la force est
 //     nulle comme pour tout voisin au-delà du rayon de coupure
-template<int EVFLAG, int GHOST_NEWTON>
-void ForceLJ::compute_halfneigh_avx2(Atom &atom, Neighbor &neighbor, int me)
+template<int EVFLAG, int GHOST_NEWTON, int PRUNE>
+void ForceLJ::compute_halfneigh_avx2(Atom &atom, const int* list, const int* start, const int* num, int nall_list)
 {
   const int nlocal = atom.nlocal;
   const int nall = atom.nlocal + atom.nghost;
+  (void) nall_list;
   const double* const x = atom.x;
   double* const f = atom.f;
 
@@ -362,10 +447,16 @@ void ForceLJ::compute_halfneigh_avx2(Atom &atom, Neighbor &neighbor, int me)
   __m256d v_energy = _mm256_setzero_pd();
   __m256d v_virial = _mm256_setzero_pd();
 
+  // élagage (PRUNE = 1, variante -DLJ_PRUNE) : liste réduite écrite au passage
+  const __m256d rinsq = _mm256_set1_pd((cutforce + prune_delta) * (cutforce + prune_delta));
+  int out_offset = 0;
+
   for(int i = 0; i < nlocal; i++) {
-    const int* const neighs = &neighbor.neighbors[neighbor.neighstart[i]];
-    const int numneighs = neighbor.numneigh[i];
+    const int* const neighs = &list[start[i]];
+    const int numneighs = num[i];
     const __m256d xi = _mm256_load_pd(x + i * PAD);
+    int* const outp = PRUNE ? in_neighbors + out_offset : nullptr;
+    int m = 0;
 
     __m256d fxi = _mm256_setzero_pd();
     __m256d fyi = _mm256_setzero_pd();
@@ -400,6 +491,14 @@ void ForceLJ::compute_halfneigh_avx2(Atom &atom, Neighbor &neighbor, int me)
       const __m256d dely = _mm256_permute2f128_pd(t1, t3, 0x20);
       const __m256d delz = _mm256_permute2f128_pd(t0, t2, 0x31);
       const __m256d rsq = _mm256_fmadd_pd(delx, delx, _mm256_fmadd_pd(dely, dely, _mm256_mul_pd(delz, delz)));
+
+      if(PRUNE) {
+        // voisins gardés dans la liste réduite, tassés en tête (pshufb)
+        const int keep = _mm256_movemask_pd(_mm256_cmp_pd(rsq, rinsq, _CMP_LT_OQ));
+        const __m128i vj = _mm_loadu_si128((const __m128i*)(neighs + k));
+        _mm_storeu_si128((__m128i*)(outp + m), _mm_shuffle_epi8(vj, _mm_load_si128((const __m128i*) compress4[keep])));
+        m += __builtin_popcount(keep);
+      }
 
       // masque : tous les bits à 1 pour les voisins sous le rayon de coupure
       const __m256d in_cutoff = _mm256_cmp_pd(rsq, cutsq, _CMP_LT_OQ);
@@ -457,7 +556,21 @@ void ForceLJ::compute_halfneigh_avx2(Atom &atom, Neighbor &neighbor, int me)
     f[i * PAD + 0] += hsum256(fxi);
     f[i * PAD + 1] += hsum256(fyi);
     f[i * PAD + 2] += hsum256(fzi);
+
+    if(PRUNE) {
+      // liste réduite complétée au multiple de 4 avec l'atome factice
+      in_start[i] = out_offset;
+      in_num[i] = m;
+      const int mpad = (m + 3) & ~3;
+
+      for(int p = m; p < mpad; p++) outp[p] = nall;
+
+      out_offset += mpad;
+    }
   }
+
+  if(PRUNE)   // marge lue par le préchargement : indices valides
+    for(int p = out_offset; p < out_offset + NEIGH_MARGIN; p++) in_neighbors[p] = 0;
 
   eng_vdwl += hsum256(v_energy);
   virial += hsum256(v_virial);
