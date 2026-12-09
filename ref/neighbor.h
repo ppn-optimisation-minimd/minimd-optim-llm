@@ -113,6 +113,9 @@ class Neighbor
     template<int RULE>
     int append_range(int i, int n, int* neighptr, int first, int last,
                      MMD_float xtmp, MMD_float ytmp, MMD_float ztmp) const;
+    template<int RULE>
+    int append_chunks(int i, int n, int* neighptr, const int* chunk_start, const int* chunk_valid,
+                      int nchunks, MMD_float xtmp, MMD_float ytmp, MMD_float ztmp) const;
 
     int mbinx, mbiny, mbinz;
     int mbinxlo, mbinylo, mbinzlo;
