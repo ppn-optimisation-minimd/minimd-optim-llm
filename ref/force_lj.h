@@ -71,6 +71,14 @@ class ForceLJ : Force
     int prune_counter = 0;
     int last_build = -1;
     bool prune_read = false;
+    // Variante tolérante -DLJ_MIXED (précision mixte, voir force_lj.cpp) :
+    // positions et forces recopiées en simple précision (4 float par atome),
+    // noyau AVX2 sur 8 voisins à la fois.
+    template<int EVFLAG, int GHOST_NEWTON>
+    void compute_halfneigh_mixed(Atom &, const int* list, const int* start, const int* num);
+    float* xs = nullptr;
+    float* fs = nullptr;
+    int mixed_cap = 0;
     template<int EVFLAG, int GHOST_NEWTON>
     void compute_halfneigh_threaded(Atom &, Neighbor &, int);
 

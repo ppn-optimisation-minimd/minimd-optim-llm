@@ -529,7 +529,7 @@ void Neighbor::build(Atom &atom)
          factice : un noyau de force vectorisé peut la parcourir par paquets
          de 4 sans traiter de reliquat. numneigh[i] reste le vrai nombre de
          voisins. La liste suivante commence juste après. */
-      const int npad = (n + 3) & ~3;
+      const int npad = (n + NEIGH_PAD - 1) & ~(NEIGH_PAD - 1);
 
       for(int p = n; p < npad; p++) neighptr[p] = nall;
 
