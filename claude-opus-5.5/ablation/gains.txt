@@ -1,0 +1,37 @@
+== seule, sur l'origine
+v01          seul_v01      vs origine       14.220 ->  13.963 s    -1.8 %  (seuil  1.0 %) CONCLUANT  init 20.56->6.11 s
+v02          seul_v02      vs origine       14.220 ->  10.068 s   -29.2 %  (seuil  6.2 %) CONCLUANT  init 20.56->20.07 s
+v02v03       seul_v02v03   vs origine       14.220 ->   8.571 s   -39.7 %  (seuil  1.0 %) CONCLUANT  init 20.56->19.95 s
+v05          seul_v05      vs origine       14.220 ->  11.941 s   -16.0 %  (seuil  1.5 %) CONCLUANT  init 20.56->18.78 s
+v07          seul_v07      vs origine       14.220 ->  13.956 s    -1.9 %  (seuil  1.0 %) CONCLUANT  init 20.56->20.52 s
+v08          seul_v08      vs origine       14.220 ->  13.849 s    -2.6 %  (seuil  1.0 %) CONCLUANT  init 20.56->20.53 s
+v09          seul_v09      vs origine       14.220 ->  12.511 s   -12.0 %  (seuil  1.0 %) CONCLUANT  init 20.56->20.21 s
+v11          seul_v11      vs origine       14.220 ->  13.954 s    -1.9 %  (seuil  1.0 %) CONCLUANT  init 20.56->9.64 s
+v14          seul_v14      vs origine       14.220 ->  11.750 s   -17.4 %  (seuil  1.0 %) CONCLUANT  init 20.56->19.27 s
+== dans l'ordre (chaine)
+v01          chaine_v01    vs origine       14.220 ->  13.986 s    -1.6 %  (seuil  1.0 %) CONCLUANT  init 20.56->6.11 s
+v02          chaine_v02    vs chaine_v01    13.986 ->  10.071 s   -28.0 %  (seuil  2.9 %) CONCLUANT  init 6.11->5.65 s
+v03          chaine_v03    vs chaine_v02    10.071 ->   8.565 s   -15.0 %  (seuil  6.2 %) CONCLUANT  init 5.65->5.58 s
+v04          chaine_v04    vs chaine_v03     8.565 ->   7.912 s    -7.6 %  (seuil  7.6 %) CONCLUANT  init 5.58->5.60 s
+v05          chaine_v05    vs chaine_v04     7.912 ->   5.782 s   -26.9 %  (seuil 40.5 %) non concluant  init 5.60->3.97 s
+v06          chaine_v06    vs chaine_v05     5.782 ->   4.496 s   -22.2 %  (seuil 40.5 %) non concluant  init 3.97->3.67 s
+v07          chaine_v07    vs chaine_v06     4.496 ->   4.440 s    -1.3 %  (seuil  9.3 %) non concluant  init 3.67->3.59 s
+v08          chaine_v08    vs chaine_v07     4.440 ->   4.304 s    -3.1 %  (seuil  0.9 %) CONCLUANT  init 3.59->3.58 s
+v09          chaine_v09    vs chaine_v08     4.304 ->   4.044 s    -6.0 %  (seuil  0.7 %) CONCLUANT  init 3.58->3.63 s
+v10          chaine_v10    vs chaine_v09     4.044 ->   3.832 s    -5.2 %  (seuil  0.5 %) CONCLUANT  init 3.63->3.62 s
+v11          chaine_v11    vs chaine_v10     3.832 ->   3.806 s    -0.7 %  (seuil  0.5 %) CONCLUANT  init 3.62->3.01 s
+v12          chaine_v12    vs chaine_v11     3.806 ->   3.632 s    -4.6 %  (seuil  0.5 %) CONCLUANT  init 3.01->2.87 s
+v13          chaine_v13    vs chaine_v12     3.632 ->   3.636 s    +0.1 %  (seuil  0.7 %) non concluant  init 2.87->2.87 s
+v14          chaine_v14    vs chaine_v13     3.636 ->   3.502 s    -3.7 %  (seuil  0.7 %) CONCLUANT  init 2.87->2.69 s
+v15          chaine_v15    vs chaine_v14     3.502 ->   3.445 s    -1.6 %  (seuil  0.5 %) CONCLUANT  init 2.69->2.69 s
+v16          chaine_v16    vs chaine_v15     3.445 ->   3.440 s    -0.2 %  (seuil  0.7 %) non concluant  init 2.69->2.69 s
+== retirée de v16
+v01          sans_v01      vs chaine_v16     3.440 ->   3.453 s    +0.4 %  (seuil  0.7 %) non concluant  init 2.69->8.22 s
+v07          sans_v07      vs chaine_v16     3.440 ->   3.444 s    +0.1 %  (seuil  0.7 %) non concluant  init 2.69->2.70 s
+v08          sans_v08      vs chaine_v16     3.440 ->   3.563 s    +3.6 %  (seuil  0.7 %) CONCLUANT  init 2.69->2.69 s
+v09          sans_v09      vs chaine_v16     3.440 ->   3.588 s    +4.3 %  (seuil  0.7 %) CONCLUANT  init 2.69->2.70 s
+v10          sans_v10      vs chaine_v16     3.440 ->   3.522 s    +2.4 %  (seuil  0.7 %) CONCLUANT  init 2.69->2.69 s
+v11          sans_v11      vs chaine_v16     3.440 ->   3.450 s    +0.3 %  (seuil  5.6 %) non concluant  init 2.69->3.26 s
+v14          sans_v14      vs chaine_v16     3.440 ->   3.581 s    +4.1 %  (seuil  0.8 %) CONCLUANT  init 2.69->2.87 s
+v15          sans_v15      vs chaine_v16     3.440 ->   3.509 s    +2.0 %  (seuil  0.7 %) CONCLUANT  init 2.69->2.69 s
+chaine_v05 runs [8.636327 5.733605 5.760454 5.782356 5.793027]

@@ -1,0 +1,194 @@
+diff --git a/ref/force_eam.cpp b/ref/force_eam.cpp
+index 18ac567..630269b 100644
+--- a/ref/force_eam.cpp
++++ b/ref/force_eam.cpp
+@@ -129,7 +129,7 @@ void ForceEAM::compute_halfneigh(Atom &atom, Neighbor &neighbor, Comm &comm, int
+   // loop over neighbors of my atoms
+ 
+   for(MMD_int i = 0; i < nlocal; i++) {
+-    int* neighs = &neighbor.neighbors[i * neighbor.maxneighs];
++    int* neighs = &neighbor.neighbors[neighbor.neighstart[i]];
+     const int numneigh = neighbor.numneigh[i];
+     const MMD_float xtmp = x[i * PAD + 0];
+     const MMD_float ytmp = x[i * PAD + 1];
+@@ -192,7 +192,7 @@ void ForceEAM::compute_halfneigh(Atom &atom, Neighbor &neighbor, Comm &comm, int
+   // compute forces on each atom
+   // loop over neighbors of my atoms
+   for(MMD_int i = 0; i < nlocal; i++) {
+-    int* neighs = &neighbor.neighbors[i * neighbor.maxneighs];
++    int* neighs = &neighbor.neighbors[neighbor.neighstart[i]];
+     const int numneigh = neighbor.numneigh[i];
+     const MMD_float xtmp = x[i * PAD + 0];
+     const MMD_float ytmp = x[i * PAD + 1];
+@@ -303,7 +303,7 @@ void ForceEAM::compute_fullneigh(Atom &atom, Neighbor &neighbor, Comm &comm, int
+ 
+   OMPFORSCHEDULE
+   for(MMD_int i = 0; i < nlocal; i++) {
+-    int* neighs = &neighbor.neighbors[i * neighbor.maxneighs];
++    int* neighs = &neighbor.neighbors[neighbor.neighstart[i]];
+     const int jnum = neighbor.numneigh[i];
+     const MMD_float xtmp = x[i * PAD + 0];
+     const MMD_float ytmp = x[i * PAD + 1];
+@@ -367,7 +367,7 @@ void ForceEAM::compute_fullneigh(Atom &atom, Neighbor &neighbor, Comm &comm, int
+ 
+   OMPFORSCHEDULE
+   for(MMD_int i = 0; i < nlocal; i++) {
+-    int* neighs = &neighbor.neighbors[i * neighbor.maxneighs];
++    int* neighs = &neighbor.neighbors[neighbor.neighstart[i]];
+     const int numneigh = neighbor.numneigh[i];
+     const MMD_float xtmp = x[i * PAD + 0];
+     const MMD_float ytmp = x[i * PAD + 1];
+diff --git a/ref/force_lj.cpp b/ref/force_lj.cpp
+index 4c0eff9..294352e 100644
+--- a/ref/force_lj.cpp
++++ b/ref/force_lj.cpp
+@@ -178,7 +178,7 @@ void ForceLJ::compute_original(Atom &atom, Neighbor &neighbor, int me)
+   // store force on both atoms i and j
+ 
+   for(int i = 0; i < nlocal; i++) {
+-    const int* const neighs = &neighbor.neighbors[i * neighbor.maxneighs];
++    const int* const neighs = &neighbor.neighbors[neighbor.neighstart[i]];
+     const int numneigh = neighbor.numneigh[i];
+     const MMD_float xtmp = x[i * PAD + 0];
+     const MMD_float ytmp = x[i * PAD + 1];
+@@ -257,7 +257,7 @@ void ForceLJ::compute_halfneigh(Atom &atom, Neighbor &neighbor, int me)
+   MMD_float t_virial = 0;
+ 
+   for(int i = 0; i < nlocal; i++) {
+-    const int* const neighs = &neighbor.neighbors[i * neighbor.maxneighs];
++    const int* const neighs = &neighbor.neighbors[neighbor.neighstart[i]];
+     const int numneighs = neighbor.numneigh[i];
+     const MMD_float xtmp = x[i * PAD + 0];
+     const MMD_float ytmp = x[i * PAD + 1];
+@@ -363,7 +363,7 @@ void ForceLJ::compute_halfneigh_avx2(Atom &atom, Neighbor &neighbor, int me)
+   __m256d v_virial = _mm256_setzero_pd();
+ 
+   for(int i = 0; i < nlocal; i++) {
+-    const int* const neighs = &neighbor.neighbors[i * neighbor.maxneighs];
++    const int* const neighs = &neighbor.neighbors[neighbor.neighstart[i]];
+     const int numneighs = neighbor.numneigh[i];
+     const __m256d xi = _mm256_load_pd(x + i * PAD);
+ 
+@@ -486,7 +486,7 @@ void ForceLJ::compute_halfneigh_threaded(Atom &atom, Neighbor &neighbor, int me)
+ 
+   OMPFORSCHEDULE
+   for(int i = 0; i < nlocal; i++) {
+-    const int* const neighs = &neighbor.neighbors[i * neighbor.maxneighs];
++    const int* const neighs = &neighbor.neighbors[neighbor.neighstart[i]];
+     const int numneighs = neighbor.numneigh[i];
+     const MMD_float xtmp = x[i * PAD + 0];
+     const MMD_float ytmp = x[i * PAD + 1];
+@@ -584,7 +584,7 @@ void ForceLJ::compute_fullneigh(Atom &atom, Neighbor &neighbor, int me)
+ 
+   OMPFORSCHEDULE
+   for(int i = 0; i < nlocal; i++) {
+-    const int* const neighs = &neighbor.neighbors[i * neighbor.maxneighs];
++    const int* const neighs = &neighbor.neighbors[neighbor.neighstart[i]];
+     const int numneighs = neighbor.numneigh[i];
+     const MMD_float xtmp = x[i * PAD + 0];
+     const MMD_float ytmp = x[i * PAD + 1];
+diff --git a/ref/neighbor.cpp b/ref/neighbor.cpp
+index a6c9ad2..4cbd265 100644
+--- a/ref/neighbor.cpp
++++ b/ref/neighbor.cpp
+@@ -57,6 +57,7 @@ Neighbor::Neighbor(int ntypes_)
+   ntypes = ntypes_;
+   max_totalneigh = 0;
+   numneigh = NULL;
++  neighstart = NULL;
+   neighbors = NULL;
+   maxneighs = 100;
+   nmax = 0;
+@@ -89,6 +90,7 @@ Neighbor::~Neighbor()
+   if(numneigh) free(numneigh);
+   if(neighbors) free(neighbors);
+ #endif
++  free(neighstart);
+   
+   if(bincount) free(bincount);
+ 
+@@ -275,6 +277,8 @@ void Neighbor::build(Atom &atom)
+     if(neighbors) free(neighbors);
+ 
+     numneigh = (int*) malloc(nmax * sizeof(int));
++    free(neighstart);
++    neighstart = (int*) malloc(nmax * sizeof(int));
+     // 4 entiers de marge : append_range écrit par paquets de 4
+     neighbors = (int*) malloc(((size_t) nmax * maxneighs + 4) * sizeof(int));
+ #endif
+@@ -315,10 +319,16 @@ void Neighbor::build(Atom &atom)
+     resize = 0;
+     #pragma omp barrier
+ 
+-    OMPFORSCHEDULE
++    /* Les listes sont rangées bout à bout dans neighbors[] : le début de
++       celle de i dépend de la longueur des précédentes. La boucle s'exécute
++       donc dans l'ordre des atomes, sur le seul thread maître. */
++    #pragma omp master
++    {
++    int offset = 0;
++
+     for(int i = 0; i < nlocal; i++) {
+-      int* neighptr = &neighbors[i * maxneighs];
+-      /* if necessary, goto next page and add pages */
++      int* neighptr = &neighbors[offset];
++      neighstart[i] = offset;
+ 
+       int n = 0;
+ 
+@@ -363,18 +373,28 @@ void Neighbor::build(Atom &atom)
+       /* complète la liste jusqu'au multiple de 4 suivant avec l'atome
+          factice : un noyau de force vectorisé peut la parcourir par paquets
+          de 4 sans traiter de reliquat. numneigh[i] reste le vrai nombre de
+-         voisins. Comme maxneighs est un multiple de 4 et que n < maxneighs
+-         (sinon la liste est reconstruite), on ne sort pas de la ligne de i. */
+-      for(int p = n; p < ((n + 3) & ~3); p++) neighptr[p] = nall;
++         voisins. La liste suivante commence juste après. */
++      const int npad = (n + 3) & ~3;
++
++      for(int p = n; p < npad; p++) neighptr[p] = nall;
++
++      offset += npad;
+ 
++      /* neighbors[] est dimensionné pour maxneighs voisins par atome : si un
++         atome en a davantage, tout sera refait avec un tableau plus grand.
++         D'ici là on continue seulement pour connaître le plus grand nombre
++         de voisins, en réécrivant au début du tableau pour ne pas déborder. */
+       if(n >= maxneighs) {
+         resize = 1;
+ 
+         if(n >= new_maxneighs) new_maxneighs = n;
+       }
++
++      if(resize) offset = 0;
++    }
+     }
+ 
+-    // #pragma omp barrier
++    #pragma omp barrier
+ 
+     if(resize) {
+       #pragma omp master
+diff --git a/ref/neighbor.h b/ref/neighbor.h
+index b64662f..24d184d 100644
+--- a/ref/neighbor.h
++++ b/ref/neighbor.h
+@@ -47,11 +47,14 @@ class Neighbor
+     int max_totalneigh;              // largest # of neighbors ever stored
+ 
+     int* numneigh;                   // # of neighbors for each atom
++    int* neighstart;                 // position dans neighbors[] du premier voisin de chaque atome
+     int* neighbors;                  // array of neighbors of each atom
+-                                     // la liste de l'atome i occupe neighbors[i*maxneighs ...] ; après ses
+-                                     // numneigh[i] voisins, elle est complétée jusqu'au multiple de 4 suivant
+-                                     // par l'indice nlocal+nghost d'un atome factice placé très loin
+-    int maxneighs;				   // max number of neighbors per atom (toujours un multiple de 4)
++                                     // Les listes sont rangées bout à bout : celle de l'atome i commence à
++                                     // neighbors[neighstart[i]] ; après ses numneigh[i] voisins, elle est
++                                     // complétée jusqu'au multiple de 4 suivant par l'indice nlocal+nghost
++                                     // d'un atome factice placé très loin, puis vient la liste de i+1.
++    int maxneighs;				   // max number of neighbors per atom (toujours un multiple de 4) ;
++                                     // ne sert plus qu'à dimensionner neighbors[] (nmax * maxneighs)
+     int halfneigh;
+ 
+     MMD_int ghost_newton;

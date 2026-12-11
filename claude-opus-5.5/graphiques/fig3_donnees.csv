@@ -1,0 +1,10 @@
+optimisation,reduction_t_total_pct
+v02 + v03 noyau de force AVX2,39.72881635796674
+v02 force vectorisée (omp simd),29.197195941085052
+v14 cases plus petites,17.371127256494002
+v05 listes rangées par case,16.029119073347474
+v09 tri spatial initial,12.014768257402741
+v08 intégration fusionnée,2.6118923839296926
+v07 intégration à plat,1.853015318329354
+v11 grandes pages,1.8702164943103172
+v01 croissance des tableaux,1.8094849506587907

@@ -1,0 +1,75 @@
+diff --git a/ref/integrate.cpp b/ref/integrate.cpp
+index 431a0f2..fb41066 100644
+--- a/ref/integrate.cpp
++++ b/ref/integrate.cpp
+@@ -67,6 +67,20 @@ void Integrate::finalIntegrate()
+ 
+ }
+ 
++// finalIntegrate du pas courant suivi de initialIntegrate du pas suivant, en
++// un seul passage : les deux utilisent les mêmes forces, et rien ne lit les
++// vitesses entre les deux quand le pas courant n'affiche pas T, U, P. On lit
++// et on écrit ainsi les tableaux v et f une fois de moins par pas.
++void Integrate::finalInitialIntegrate()
++{
++  OMPFORSCHEDULE
++  for(MMD_int i = 0; i < nlocal * PAD; i++) {
++    v[i] += dtforce * f[i];
++    v[i] += dtforce * f[i];
++    x[i] += dt * v[i];
++  }
++}
++
+ void Integrate::run(Atom &atom, Force* force, Neighbor &neighbor,
+                     Comm &comm, Thermo &thermo, Timer &timer)
+ {
+@@ -84,6 +98,7 @@ void Integrate::run(Atom &atom, Force* force, Neighbor &neighbor,
+   #pragma omp parallel private(i,n)
+   {
+     int next_sort = sort_every>0?sort_every:ntimes+1;
++    bool initial_done = false;   // vrai si initialIntegrate du pas a déjà été fait à la fin du pas précédent
+ 
+     for(n = 0; n < ntimes; n++) {
+ 
+@@ -95,7 +110,7 @@ void Integrate::run(Atom &atom, Force* force, Neighbor &neighbor,
+       xold = atom.xold;
+       nlocal = atom.nlocal;
+ 
+-      initialIntegrate();
++      if(!initial_done) initialIntegrate();
+ 
+       #pragma omp master
+       timer.stamp();
+@@ -198,7 +213,19 @@ void Integrate::run(Atom &atom, Force* force, Neighbor &neighbor,
+ 
+       #pragma omp barrier
+ 
+-      finalIntegrate();
++      // Dernier pas, ou pas où T, U, P sont calculés à partir des vitesses :
++      // demi-pas final seul. Sinon on enchaîne tout de suite le demi-pas
++      // initial du pas suivant.
++      const bool thermo_step = thermo.nstat && ((n + 1) % thermo.nstat == 0);
++
++      if(n + 1 == ntimes || thermo_step) {
++        finalIntegrate();
++        initial_done = false;
++      } else {
++        x = atom.x;
++        finalInitialIntegrate();
++        initial_done = true;
++      }
+ 
+       if(thermo.nstat) thermo.compute(n + 1, atom, neighbor, force, timer, comm);
+ 
+diff --git a/ref/integrate.h b/ref/integrate.h
+index bb22f94..2927159 100644
+--- a/ref/integrate.h
++++ b/ref/integrate.h
+@@ -54,6 +54,7 @@ class Integrate
+     void setup();
+     void initialIntegrate();
+     void finalIntegrate();
++    void finalInitialIntegrate();
+     void run(Atom &, Force*, Neighbor &, Comm &, Thermo &, Timer &);
+ 
+     ThreadData* threads;

@@ -1,0 +1,213 @@
+diff --git a/ref/atom.cpp b/ref/atom.cpp
+index b0f700b..6b67703 100644
+--- a/ref/atom.cpp
++++ b/ref/atom.cpp
+@@ -71,9 +71,9 @@ Atom::~Atom()
+ void Atom::growarray()
+ {
+   int nold = nmax;
+-  // Croissance geometrique (x1,5, au moins DELTA) : chaque agrandissement
+-  // realloue et recopie tous les tableaux, donc un pas fixe de DELTA atomes
+-  // coutait un temps quadratique en nombre d'atomes (200 recopies pour 4 M).
++  // Croissance géométrique (x1,5, au moins DELTA) : chaque agrandissement
++  // réalloue et recopie tous les tableaux, donc un pas fixe de DELTA atomes
++  // coûtait un temps quadratique en nombre d'atomes (200 recopies pour 4 M).
+   nmax += (nmax / 2 > DELTA) ? nmax / 2 : DELTA;
+   x = (MMD_float*) realloc_2d_MMD_float_array(x, nmax, PAD, PAD * nold);
+   v = (MMD_float*) realloc_2d_MMD_float_array(v, nmax, PAD, PAD * nold);
+@@ -278,34 +278,35 @@ MMD_float* Atom::realloc_2d_MMD_float_array(MMD_float* array,
+   return newarray;
+ }
+ 
+-/* create a 2-d MMD_float array */
++/* create a 2-d MMD_float array
++   - mis à zéro : le 4e réel de chaque atome (PAD = 4) doit valoir 0.
++     calloc rend des pages déjà nulles sans les toucher : la partie du
++     tableau qui ne sert pas encore n'occupe pas de mémoire physique.
++   - aligné sur une ligne de cache (64 octets) : avec PAD = 4, un atome ne
++     chevauche jamais deux lignes et se charge par une lecture alignée.
++     L'adresse rendue par calloc est rangée juste avant le tableau, pour
++     destroy_2d_MMD_float_array. */
+ 
+ MMD_float* Atom::create_2d_MMD_float_array(int n1, int n2)
+ {
+-  MMD_float* array;
+-
+   if(n1 * n2 == 0) return NULL;
+ 
+-  #ifdef ALIGNMALLOC
+-    array = (MMD_float*) _mm_malloc((n1 * n2 + 1024 + 1) * sizeof(MMD_float), ALIGNMALLOC);
+-  #else
+-    array = (MMD_float*) malloc((n1 * n2 + 1024 + 1) * sizeof(MMD_float));
+-  #endif
++  const size_t bytes = ((size_t) n1 * n2 + 1024 + 1) * sizeof(MMD_float);
++  const size_t align = 64;
++  char* const raw = (char*) calloc(1, bytes + align + sizeof(void*));
++
++  if(raw == NULL) return NULL;
+ 
+-  return array;
++  char* const aligned = raw + sizeof(void*) + (align - ((size_t)(raw + sizeof(void*)) & (align - 1))) % align;
++  ((void**) aligned)[-1] = raw;
++  return (MMD_float*) aligned;
+ }
+ 
+ /* free memory of a 2-d MMD_float array */
+ 
+ void Atom::destroy_2d_MMD_float_array(MMD_float* array)
+ {
+-  if(array != NULL) {
+-  #ifdef ALIGNMALLOC
+-	_mm_free(array);
+-  #else
+-      free(array);
+-  #endif
+-  }
++  if(array != NULL) free(((void**) array)[-1]);
+ }
+ 
+ int * Atom::realloc_1d_int_array(int* array,
+diff --git a/ref/force_lj.cpp b/ref/force_lj.cpp
+index b50a828..4c0eff9 100644
+--- a/ref/force_lj.cpp
++++ b/ref/force_lj.cpp
+@@ -40,9 +40,9 @@
+ 
+ // Noyau écrit avec les intrinsèques AVX2 (compute_halfneigh_avx2) : seulement
+ // si le compilateur vise un processeur qui a AVX2 et FMA, en double précision
+-// et avec 3 doubles par atome. Sinon (autre processeur, Mac ARM, -march=x86-64)
+-// c'est le noyau portable compute_halfneigh qui sert.
+-#if defined(__AVX2__) && defined(__FMA__) && PRECISION == 2 && PAD == 3
++// et avec 4 doubles par atome. Sinon (autre processeur, Mac ARM, -march=x86-64,
++// -DPAD3) c'est le noyau portable compute_halfneigh qui sert.
++#if defined(__AVX2__) && defined(__FMA__) && PRECISION == 2 && PAD == 4
+ #include <immintrin.h>
+ #define LJ_HALFNEIGH_AVX2
+ #endif
+@@ -327,12 +327,16 @@ static inline double hsum256(__m256d v)
+ 
+ //même calcul que compute_halfneigh avec UNIFORM = 1, écrit avec les
+ //intrinsèques AVX2 : 4 voisins de l'atome i sont traités à la fois.
+-//  -rassemblement (gather) : les positions des 4 voisins sont lues dans x[]
+-//     (3 doubles par atome) et rangées en trois vecteurs xj, yj, zj
+-//  -calcul : une seule suite d'instructions sur 4 doubles, sans branchement ;
+-//     la force est annulée par un masque au-delà du rayon de coupure
+-//  -dispersion (scatter) : AVX2 n'a pas d'écriture dispersée, la réaction est
+-//     retranchée de f[j] atome par atome (x et y ensemble, puis z)
++//Un atome occupe 4 doubles (x, y, z, 0), donc un registre de 256 bits.
++//  -pour chaque voisin j, une seule soustraction de registres donne le
++//     vecteur i -> j (delx, dely, delz, 0)
++//  -les 4 vecteurs sont transposés en delx, dely, delz (4 voisins par
++//     registre) pour calculer rsq et la force en une seule suite
++//     d'instructions sur 4 doubles, sans branchement : la force est annulée
++//     par un masque au-delà du rayon de coupure
++//  -la réaction est retranchée de f[j] voisin par voisin, un registre entier
++//     à la fois : f[j] -= (vecteur i -> j) * force (AVX2 n'a pas d'écriture
++//     dispersée)
+ //  -pas de boucle de reliquat : Neighbor::build complète chaque liste à un
+ //     multiple de 4 avec un atome factice très éloigné, dont la force est
+ //     nulle comme pour tout voisin au-delà du rayon de coupure
+@@ -361,9 +365,7 @@ void ForceLJ::compute_halfneigh_avx2(Atom &atom, Neighbor &neighbor, int me)
+   for(int i = 0; i < nlocal; i++) {
+     const int* const neighs = &neighbor.neighbors[i * neighbor.maxneighs];
+     const int numneighs = neighbor.numneigh[i];
+-    const __m256d xi = _mm256_set1_pd(x[i * PAD + 0]);
+-    const __m256d yi = _mm256_set1_pd(x[i * PAD + 1]);
+-    const __m256d zi = _mm256_set1_pd(x[i * PAD + 2]);
++    const __m256d xi = _mm256_load_pd(x + i * PAD);
+ 
+     __m256d fxi = _mm256_setzero_pd();
+     __m256d fyi = _mm256_setzero_pd();
+@@ -372,23 +374,20 @@ void ForceLJ::compute_halfneigh_avx2(Atom &atom, Neighbor &neighbor, int me)
+     for(int k = 0; k < numneighs; k += 4) {
+       const long j0 = neighs[k], j1 = neighs[k + 1], j2 = neighs[k + 2], j3 = neighs[k + 3];
+ 
+-      // rassemblement : (x,y) des voisins 0 et 2 dans un registre, 1 et 3
+-      // dans un autre, puis entrelacement -> xj = x0 x1 x2 x3, yj = y0 y1 y2 y3
+-      const double* const x0 = x + j0 * PAD;
+-      const double* const x1 = x + j1 * PAD;
+-      const double* const x2 = x + j2 * PAD;
+-      const double* const x3 = x + j3 * PAD;
+-      const __m256d xy02 = _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(x0)), _mm_loadu_pd(x2), 1);
+-      const __m256d xy13 = _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_loadu_pd(x1)), _mm_loadu_pd(x3), 1);
+-      const __m256d xj = _mm256_unpacklo_pd(xy02, xy13);
+-      const __m256d yj = _mm256_unpackhi_pd(xy02, xy13);
+-      const __m128d z01 = _mm_loadh_pd(_mm_load_sd(x0 + 2), x1 + 2);
+-      const __m128d z23 = _mm_loadh_pd(_mm_load_sd(x2 + 2), x3 + 2);
+-      const __m256d zj = _mm256_insertf128_pd(_mm256_castpd128_pd256(z01), z23, 1);
+-
+-      const __m256d delx = _mm256_sub_pd(xi, xj);
+-      const __m256d dely = _mm256_sub_pd(yi, yj);
+-      const __m256d delz = _mm256_sub_pd(zi, zj);
++      // vecteurs i -> j : un registre (delx, dely, delz, 0) par voisin
++      const __m256d d0 = _mm256_sub_pd(xi, _mm256_load_pd(x + j0 * PAD));
++      const __m256d d1 = _mm256_sub_pd(xi, _mm256_load_pd(x + j1 * PAD));
++      const __m256d d2 = _mm256_sub_pd(xi, _mm256_load_pd(x + j2 * PAD));
++      const __m256d d3 = _mm256_sub_pd(xi, _mm256_load_pd(x + j3 * PAD));
++
++      // transposition : delx = (delx0 delx1 delx2 delx3), de même dely, delz
++      const __m256d t0 = _mm256_unpacklo_pd(d0, d1);   // x0 x1 z0 z1
++      const __m256d t1 = _mm256_unpackhi_pd(d0, d1);   // y0 y1  0  0
++      const __m256d t2 = _mm256_unpacklo_pd(d2, d3);   // x2 x3 z2 z3
++      const __m256d t3 = _mm256_unpackhi_pd(d2, d3);   // y2 y3  0  0
++      const __m256d delx = _mm256_permute2f128_pd(t0, t2, 0x20);
++      const __m256d dely = _mm256_permute2f128_pd(t1, t3, 0x20);
++      const __m256d delz = _mm256_permute2f128_pd(t0, t2, 0x31);
+       const __m256d rsq = _mm256_fmadd_pd(delx, delx, _mm256_fmadd_pd(dely, dely, _mm256_mul_pd(delz, delz)));
+ 
+       // masque : tous les bits à 1 pour les voisins sous le rayon de coupure
+@@ -414,27 +413,18 @@ void ForceLJ::compute_halfneigh_avx2(Atom &atom, Neighbor &neighbor, int me)
+         force_j = _mm256_and_pd(force, local_j);
+       }
+ 
+-      const __m256d fxj = _mm256_mul_pd(delx, force_j);
+-      const __m256d fyj = _mm256_mul_pd(dely, force_j);
+-      const __m256d fzj = _mm256_mul_pd(delz, force_j);
+-
+-      // dispersion : fxy02 = fx0 fy0 fx2 fy2, fxy13 = fx1 fy1 fx3 fy3
+-      const __m256d fxy02 = _mm256_unpacklo_pd(fxj, fyj);
+-      const __m256d fxy13 = _mm256_unpackhi_pd(fxj, fyj);
+-      const __m128d fz01 = _mm256_castpd256_pd128(fzj);
+-      const __m128d fz23 = _mm256_extractf128_pd(fzj, 1);
++      // f[j] -= (vecteur i -> j) * force de la paire, la force du voisin
++      // numéro n étant d'abord recopiée dans les 4 éléments d'un registre.
++      // Les 4 voisins sont traités l'un après l'autre : si l'atome factice
++      // apparaît plusieurs fois, chaque écriture voit la précédente.
+       double* const f0 = f + j0 * PAD;
+       double* const f1 = f + j1 * PAD;
+       double* const f2 = f + j2 * PAD;
+       double* const f3 = f + j3 * PAD;
+-      _mm_storeu_pd(f0, _mm_sub_pd(_mm_loadu_pd(f0), _mm256_castpd256_pd128(fxy02)));
+-      _mm_store_sd(f0 + 2, _mm_sub_sd(_mm_load_sd(f0 + 2), fz01));
+-      _mm_storeu_pd(f1, _mm_sub_pd(_mm_loadu_pd(f1), _mm256_castpd256_pd128(fxy13)));
+-      _mm_store_sd(f1 + 2, _mm_sub_sd(_mm_load_sd(f1 + 2), _mm_unpackhi_pd(fz01, fz01)));
+-      _mm_storeu_pd(f2, _mm_sub_pd(_mm_loadu_pd(f2), _mm256_extractf128_pd(fxy02, 1)));
+-      _mm_store_sd(f2 + 2, _mm_sub_sd(_mm_load_sd(f2 + 2), fz23));
+-      _mm_storeu_pd(f3, _mm_sub_pd(_mm_loadu_pd(f3), _mm256_extractf128_pd(fxy13, 1)));
+-      _mm_store_sd(f3 + 2, _mm_sub_sd(_mm_load_sd(f3 + 2), _mm_unpackhi_pd(fz23, fz23)));
++      _mm256_store_pd(f0, _mm256_fnmadd_pd(d0, _mm256_permute4x64_pd(force_j, 0x00), _mm256_load_pd(f0)));
++      _mm256_store_pd(f1, _mm256_fnmadd_pd(d1, _mm256_permute4x64_pd(force_j, 0x55), _mm256_load_pd(f1)));
++      _mm256_store_pd(f2, _mm256_fnmadd_pd(d2, _mm256_permute4x64_pd(force_j, 0xaa), _mm256_load_pd(f2)));
++      _mm256_store_pd(f3, _mm256_fnmadd_pd(d3, _mm256_permute4x64_pd(force_j, 0xff), _mm256_load_pd(f3)));
+ 
+       if(EVFLAG) {
+         // énergie 4 epsilon sr6 (sr6 - 1) et viriel rsq * force ; une paire
+diff --git a/ref/types.h b/ref/types.h
+index ad82f51..2be3a7d 100644
+--- a/ref/types.h
++++ b/ref/types.h
+@@ -74,7 +74,13 @@ typedef int MMD_int;
+ typedef int MMD_bigint;
+ 
+ 
+-#ifndef PAD4
++// PAD = nombre de réels par atome dans les tableaux x, v, f, xold.
++// 4 par défaut : un atome (x, y, z, 0) occupe 32 octets, soit exactement un
++// registre AVX de 256 bits, et avec des tableaux alignés sur 64 octets il ne
++// chevauche jamais deux lignes de cache. Le 4e réel vaut toujours 0 : les
++// tableaux sont alloués à zéro et personne ne l'écrit.
++// -DPAD3 redonne la disposition d'origine (3 réels par atome).
++#ifdef PAD3
+ #define PAD 3
+ #else
+ #define PAD 4
