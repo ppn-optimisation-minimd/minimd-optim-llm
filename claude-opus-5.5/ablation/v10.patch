@@ -1,0 +1,88 @@
+diff --git a/ref/force_lj.cpp b/ref/force_lj.cpp
+index 294352e..dfb669d 100644
+--- a/ref/force_lj.cpp
++++ b/ref/force_lj.cpp
+@@ -374,6 +374,17 @@ void ForceLJ::compute_halfneigh_avx2(Atom &atom, Neighbor &neighbor, int me)
+     for(int k = 0; k < numneighs; k += 4) {
+       const long j0 = neighs[k], j1 = neighs[k + 1], j2 = neighs[k + 2], j3 = neighs[k + 3];
+ 
++      // préchargement : on demande dès maintenant au processeur de ramener
++      // en cache la position et la force de deux des quatre voisins qui
++      // seront traités NEIGH_PREFETCH indices plus loin (les listes étant
++      // rangées bout à bout, ce sont ceux des atomes i suivants). Leurs
++      // adresses dépendent de la liste : le préchargeur matériel ne peut pas
++      // les deviner. Distance et nombre réglés par la mesure.
++      _mm_prefetch((const char*)(x + (long) neighs[k + NEIGH_PREFETCH] * PAD), _MM_HINT_T0);
++      _mm_prefetch((const char*)(f + (long) neighs[k + NEIGH_PREFETCH] * PAD), _MM_HINT_T0);
++      _mm_prefetch((const char*)(x + (long) neighs[k + NEIGH_PREFETCH + 2] * PAD), _MM_HINT_T0);
++      _mm_prefetch((const char*)(f + (long) neighs[k + NEIGH_PREFETCH + 2] * PAD), _MM_HINT_T0);
++
+       // vecteurs i -> j : un registre (delx, dely, delz, 0) par voisin
+       const __m256d d0 = _mm256_sub_pd(xi, _mm256_load_pd(x + j0 * PAD));
+       const __m256d d1 = _mm256_sub_pd(xi, _mm256_load_pd(x + j1 * PAD));
+diff --git a/ref/neighbor.cpp b/ref/neighbor.cpp
+index 4cbd265..cef1200 100644
+--- a/ref/neighbor.cpp
++++ b/ref/neighbor.cpp
+@@ -265,11 +265,15 @@ void Neighbor::build(Atom &atom)
+ 
+   if(nall > nmax) {
+     nmax = nall;
++    free(neighstart);
++    neighstart = (int*) malloc(nmax * sizeof(int));
++    // NEIGH_MARGIN entiers de marge après la fin utile (voir neighbor.h)
++    const size_t neighbors_bytes = ((size_t) nmax * maxneighs + NEIGH_MARGIN) * sizeof(int);
+ #ifdef ALIGNMALLOC
+     if(numneigh) _mm_free(numneigh);
+     numneigh = (int*) _mm_malloc(nmax * sizeof(int) + ALIGNMALLOC, ALIGNMALLOC);
+     if(neighbors) _mm_free(neighbors);	
+-    neighbors = (int*) _mm_malloc(nmax * maxneighs * sizeof(int) + ALIGNMALLOC, ALIGNMALLOC);
++    neighbors = (int*) _mm_malloc(neighbors_bytes + ALIGNMALLOC, ALIGNMALLOC);
+ #else
+ 
+     if(numneigh) free(numneigh);
+@@ -277,10 +281,7 @@ void Neighbor::build(Atom &atom)
+     if(neighbors) free(neighbors);
+ 
+     numneigh = (int*) malloc(nmax * sizeof(int));
+-    free(neighstart);
+-    neighstart = (int*) malloc(nmax * sizeof(int));
+-    // 4 entiers de marge : append_range écrit par paquets de 4
+-    neighbors = (int*) malloc(((size_t) nmax * maxneighs + 4) * sizeof(int));
++    neighbors = (int*) malloc(neighbors_bytes);
+ #endif
+   }
+ 
+@@ -400,12 +401,13 @@ void Neighbor::build(Atom &atom)
+       #pragma omp master
+       {
+         maxneighs = (static_cast<int>(new_maxneighs * 1.2) + 3) & ~3;   // reste un multiple de 4
++        const size_t neighbors_bytes = ((size_t) nmax * maxneighs + NEIGH_MARGIN) * sizeof(int);
+ #ifdef ALIGNMALLOC
+   		_mm_free(neighbors);
+-  		neighbors = (int*) _mm_malloc(nmax* maxneighs * sizeof(int) + ALIGNMALLOC, ALIGNMALLOC);
++  		neighbors = (int*) _mm_malloc(neighbors_bytes + ALIGNMALLOC, ALIGNMALLOC);
+ #else
+   		free(neighbors);
+-        neighbors = (int*) malloc(((size_t) nmax * maxneighs + 4) * sizeof(int));
++        neighbors = (int*) malloc(neighbors_bytes);
+ #endif
+       }
+       #pragma omp barrier
+diff --git a/ref/neighbor.h b/ref/neighbor.h
+index 24d184d..39d9946 100644
+--- a/ref/neighbor.h
++++ b/ref/neighbor.h
+@@ -36,6 +36,12 @@
+ #include "threadData.h"
+ #include "timer.h"
+ 
++// Marge, en nombre d'entiers, allouée après la fin utile de neighbors[] :
++// la construction écrit par paquets de 4 et le noyau de force AVX2 lit les
++// indices NEIGH_PREFETCH positions en avance pour précharger les atomes.
++#define NEIGH_PREFETCH 256
++#define NEIGH_MARGIN (NEIGH_PREFETCH + 8)
++
+ class Neighbor
+ {
+   public:

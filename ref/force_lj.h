@@ -55,8 +55,30 @@ class ForceLJ : Force
     void compute_original(Atom &, Neighbor &, int);
     template<int EVFLAG, int GHOST_NEWTON, int UNIFORM>
     void compute_halfneigh(Atom &, Neighbor &, int);
+    template<int EVFLAG, int GHOST_NEWTON, int PRUNE>
+    void compute_halfneigh_avx2(Atom &, const int* list, const int* start, const int* num, int nall_list);
+
+    // Variante tolérante -DLJ_PRUNE (élagage de la liste, voir force_lj.cpp) :
+    // liste réduite aux paires à moins de r_c + prune_delta, refaite tous les
+    // prune_every calculs de force à partir de la liste complète.
+    int* in_neighbors = nullptr;
+    int* in_start = nullptr;
+    int* in_num = nullptr;
+    size_t in_cap = 0;
+    int in_nmax = 0;
+    int prune_every = 5;
+    double prune_delta = 0.1;
+    int prune_counter = 0;
+    int last_build = -1;
+    bool prune_read = false;
+    // Variante tolérante -DLJ_MIXED (précision mixte, voir force_lj.cpp) :
+    // positions et forces recopiées en simple précision (4 float par atome),
+    // noyau AVX2 sur 8 voisins à la fois.
     template<int EVFLAG, int GHOST_NEWTON>
-    void compute_halfneigh_avx2(Atom &, Neighbor &, int);
+    void compute_halfneigh_mixed(Atom &, const int* list, const int* start, const int* num);
+    float* xs = nullptr;
+    float* fs = nullptr;
+    int mixed_cap = 0;
     template<int EVFLAG, int GHOST_NEWTON>
     void compute_halfneigh_threaded(Atom &, Neighbor &, int);
 

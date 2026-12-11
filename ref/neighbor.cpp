@@ -31,6 +31,8 @@
 
 #include "stdio.h"
 #include "stdlib.h"
+#include <vector>
+#include <climits>
 
 #include "neighbor.h"
 #include "openmp.h"
@@ -43,6 +45,8 @@
 #endif
 
 #define FACTOR 0.999
+// marge des tableaux bin_atom, bin_x, bin_y, bin_z (lecture par paquets de 8)
+#define BIN_MARGIN 8
 #define SMALL 1.0e-6
 
 // Coordonnée de l'atome factice qui complète les listes de voisins (voir
@@ -50,6 +54,29 @@
 // monde, assez petite pour que 1/r^2 et ses puissances restent des nombres
 // normaux (pas de dénormalisés, qui ralentiraient le calcul).
 #define DUMMY_COORD 1.0e15
+
+#ifdef NEIGHBOR_AVX2
+namespace {
+// compress8.idx[m] : positions (0 à 7) des bits à 1 de m, dans l'ordre, puis
+// des zéros ; sert à tasser en tête, avec vpermd, les indices retenus parmi 8
+// candidats (les positions restantes sont sans importance).
+struct Compress8 {
+  alignas(32) int idx[256][8];
+  Compress8()
+  {
+    for(int m = 0; m < 256; m++) {
+      int k = 0;
+
+      for(int b = 0; b < 8; b++)
+        if(m & (1 << b)) idx[m][k++] = b;
+
+      while(k < 8) idx[m][k++] = 0;
+    }
+  }
+};
+const Compress8 compress8;
+}
+#endif
 
 Neighbor::Neighbor(int ntypes_)
 {
@@ -132,53 +159,50 @@ inline int Neighbor::append_range(int i, int n, int* neighptr, int first, int la
   const MMD_float cutsq = cutneighsq[0];   // même valeur pour toutes les paires de types (voir setup)
 
 #ifdef NEIGHBOR_AVX2
-  // compress[m] : octets à recopier pour tasser en tête ceux des 4 entiers
-  // dont le bit est à 1 dans m (les positions restantes sont sans importance)
-  static const unsigned char compress[16][16] __attribute__((aligned(16))) = {
-    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},    // 0000
-    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},    // 0001
-    {4, 5, 6, 7, 0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15},    // 0010
-    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},    // 0011
-    {8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15},    // 0100
-    {0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15},    // 0101
-    {4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 12, 13, 14, 15},    // 0110
-    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},    // 0111
-    {12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},    // 1000
-    {0, 1, 2, 3, 12, 13, 14, 15, 4, 5, 6, 7, 8, 9, 10, 11},    // 1001
-    {4, 5, 6, 7, 12, 13, 14, 15, 0, 1, 2, 3, 8, 9, 10, 11},    // 1010
-    {0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 8, 9, 10, 11},    // 1011
-    {8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7},    // 1100
-    {0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15, 4, 5, 6, 7},    // 1101
-    {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3},    // 1110
-    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}     // 1111
-  };
-  // valid[r] : bits des candidats qui existent quand il en reste r (4 = 4 ou plus)
-  static const int valid[5] = {0, 1, 3, 7, 15};
+  // 8 candidats à la fois. Copies locales des pointeurs : les écritures par
+  // _mm256_storeu_si256 peuvent, pour le compilateur, modifier n'importe quel
+  // objet (type « may_alias »), ce qui l'obligeait à relire bin_x, bin_y,
+  // bin_z, bin_atom après chaque écriture.
+  const MMD_float* const bx = bin_x;
+  const MMD_float* const by = bin_y;
+  const MMD_float* const bz = bin_z;
+  const int* const ba = bin_atom;
+  // valid[r] : bits des candidats qui existent quand il en reste r (8 = 8 ou plus)
+  static const int valid[9] = {0, 1, 3, 7, 15, 31, 63, 127, 255};
 
   const __m256d vx = _mm256_set1_pd(xtmp);
   const __m256d vy = _mm256_set1_pd(ytmp);
   const __m256d vz = _mm256_set1_pd(ztmp);
   const __m256d vcutsq = _mm256_set1_pd(cutsq);
-  const __m128i vi = _mm_set1_epi32(i);
+  const __m256i vi = _mm256_set1_epi32(i);
 
-  for(int s = first; s < last; s += 4) {
-    const __m256d delx = _mm256_sub_pd(vx, _mm256_loadu_pd(bin_x + s));
-    const __m256d dely = _mm256_sub_pd(vy, _mm256_loadu_pd(bin_y + s));
-    const __m256d delz = _mm256_sub_pd(vz, _mm256_loadu_pd(bin_z + s));
-    const __m256d rsq = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(delx, delx), _mm256_mul_pd(dely, dely)),
-                                      _mm256_mul_pd(delz, delz));
-    const __m128i vj = _mm_loadu_si128((const __m128i*)(bin_atom + s));
+  for(int s = first; s < last; s += 8) {
+    const __m256d dx0 = _mm256_sub_pd(vx, _mm256_loadu_pd(bx + s));
+    const __m256d dy0 = _mm256_sub_pd(vy, _mm256_loadu_pd(by + s));
+    const __m256d dz0 = _mm256_sub_pd(vz, _mm256_loadu_pd(bz + s));
+    const __m256d dx1 = _mm256_sub_pd(vx, _mm256_loadu_pd(bx + s + 4));
+    const __m256d dy1 = _mm256_sub_pd(vy, _mm256_loadu_pd(by + s + 4));
+    const __m256d dz1 = _mm256_sub_pd(vz, _mm256_loadu_pd(bz + s + 4));
+    const __m256d rsq0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx0, dx0), _mm256_mul_pd(dy0, dy0)),
+                                       _mm256_mul_pd(dz0, dz0));
+    const __m256d rsq1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx1, dx1), _mm256_mul_pd(dy1, dy1)),
+                                       _mm256_mul_pd(dz1, dz1));
+    const __m256i vj = _mm256_loadu_si256((const __m256i*)(ba + s));
 
     // un bit par candidat : assez proche, existant, et admis par la règle
-    int keep = _mm256_movemask_pd(_mm256_cmp_pd(rsq, vcutsq, _CMP_LE_OQ));
+    int keep = _mm256_movemask_pd(_mm256_cmp_pd(rsq0, vcutsq, _CMP_LE_OQ))
+             | (_mm256_movemask_pd(_mm256_cmp_pd(rsq1, vcutsq, _CMP_LE_OQ)) << 4);
     const int remaining = last - s;
-    keep &= valid[remaining < 4 ? remaining : 4];
+    keep &= valid[remaining < 8 ? remaining : 8];
 
-    if(RULE == RULE_GREATER) keep &= _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(vj, vi)));
+    if(RULE == RULE_GREATER) keep &= _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(vj, vi)));
 
-    if(RULE == RULE_NOT_SELF) keep &= ~_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(vj, vi)));
+    if(RULE == RULE_NOT_SELF) keep &= ~_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vj, vi)));
 
-    _mm_storeu_si128((__m128i*)(neighptr + n), _mm_shuffle_epi8(vj, _mm_load_si128((const __m128i*) compress[keep])));
+    // tasse en tête les indices retenus (permutation lue dans compress8) ;
+    // on écrit toujours 8 entiers et on avance du nombre de bits à 1
+    _mm256_storeu_si256((__m256i*)(neighptr + n),
+                        _mm256_permutevar8x32_epi32(vj, _mm256_load_si256((const __m256i*) compress8.idx[keep])));
     n += __builtin_popcount(keep);
   }
 
@@ -204,6 +228,59 @@ inline int Neighbor::append_range(int i, int n, int* neighptr, int first, int la
   return n;
 }
 
+#ifdef NEIGHBOR_AVX2
+/* Même test que append_range, mais sur une suite de paquets de 8 candidats
+   préparée une fois pour toute la case de l'atome i : chunk_start[c] est le
+   premier emplacement du paquet c, chunk_valid[c] les bits des candidats qui
+   existent (le dernier paquet d'une rangée peut en avoir moins de 8). Toutes
+   les rangées du stencil sont ainsi parcourues par une seule boucle, dont le
+   nombre de tours est le même pour tous les atomes d'une case : la fin de
+   chaque rangée n'est plus un saut mal prédit. */
+template<int RULE>
+inline int Neighbor::append_chunks(int i, int n, int* neighptr, const int* chunk_start, const int* chunk_valid,
+                                   int nchunks, MMD_float xtmp, MMD_float ytmp, MMD_float ztmp) const
+{
+  const MMD_float* const bx = bin_x;
+  const MMD_float* const by = bin_y;
+  const MMD_float* const bz = bin_z;
+  const int* const ba = bin_atom;
+
+  const __m256d vx = _mm256_set1_pd(xtmp);
+  const __m256d vy = _mm256_set1_pd(ytmp);
+  const __m256d vz = _mm256_set1_pd(ztmp);
+  const __m256d vcutsq = _mm256_set1_pd(cutneighsq[0]);
+  const __m256i vi = _mm256_set1_epi32(i);
+
+  for(int c = 0; c < nchunks; c++) {
+    const int s = chunk_start[c];
+    const __m256d dx0 = _mm256_sub_pd(vx, _mm256_loadu_pd(bx + s));
+    const __m256d dy0 = _mm256_sub_pd(vy, _mm256_loadu_pd(by + s));
+    const __m256d dz0 = _mm256_sub_pd(vz, _mm256_loadu_pd(bz + s));
+    const __m256d dx1 = _mm256_sub_pd(vx, _mm256_loadu_pd(bx + s + 4));
+    const __m256d dy1 = _mm256_sub_pd(vy, _mm256_loadu_pd(by + s + 4));
+    const __m256d dz1 = _mm256_sub_pd(vz, _mm256_loadu_pd(bz + s + 4));
+    const __m256d rsq0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx0, dx0), _mm256_mul_pd(dy0, dy0)),
+                                       _mm256_mul_pd(dz0, dz0));
+    const __m256d rsq1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx1, dx1), _mm256_mul_pd(dy1, dy1)),
+                                       _mm256_mul_pd(dz1, dz1));
+    const __m256i vj = _mm256_loadu_si256((const __m256i*)(ba + s));
+
+    int keep = (_mm256_movemask_pd(_mm256_cmp_pd(rsq0, vcutsq, _CMP_LE_OQ))
+             | (_mm256_movemask_pd(_mm256_cmp_pd(rsq1, vcutsq, _CMP_LE_OQ)) << 4)) & chunk_valid[c];
+
+    if(RULE == RULE_GREATER) keep &= _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(vj, vi)));
+
+    if(RULE == RULE_NOT_SELF) keep &= ~_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vj, vi)));
+
+    _mm256_storeu_si256((__m256i*)(neighptr + n),
+                        _mm256_permutevar8x32_epi32(vj, _mm256_load_si256((const __m256i*) compress8.idx[keep])));
+    n += __builtin_popcount(keep);
+  }
+
+  return n;
+}
+#endif
+
 /* Range les atomes (locaux et fantômes) case par case, à partir du
    classement fait par binatoms : positions recopiées dans bin_x/y/z, indices
    d'origine dans bin_atom, début de chaque case dans bin_start. */
@@ -212,45 +289,58 @@ void Neighbor::sort_into_bins(Atom &atom)
   const int nall = atom.nlocal + atom.nghost;
   const MMD_float* const x = atom.x;
 
+  // appelée par tous les threads : réallocation et somme cumulée par le
+  // maître, copie partagée (voir plus bas)
+  #pragma omp master
+  {
   if(nall > bin_nmax) {
     bin_nmax = nall;
     free(bin_atom);
     free(bin_x);
     free(bin_y);
     free(bin_z);
-    // 4 emplacements de marge : append_range lit par paquets de 4
-    bin_atom = (int*) malloc((bin_nmax + 4) * sizeof(int));
-    bin_x = (MMD_float*) malloc((bin_nmax + 4) * sizeof(MMD_float));
-    bin_y = (MMD_float*) malloc((bin_nmax + 4) * sizeof(MMD_float));
-    bin_z = (MMD_float*) malloc((bin_nmax + 4) * sizeof(MMD_float));
-    advise_huge_pages(bin_atom, (bin_nmax + 4) * sizeof(int));
-    advise_huge_pages(bin_x, (bin_nmax + 4) * sizeof(MMD_float));
-    advise_huge_pages(bin_y, (bin_nmax + 4) * sizeof(MMD_float));
-    advise_huge_pages(bin_z, (bin_nmax + 4) * sizeof(MMD_float));
+    // BIN_MARGIN emplacements de marge : append_range lit par paquets de 8
+    bin_atom = (int*) malloc((bin_nmax + BIN_MARGIN) * sizeof(int));
+    bin_x = (MMD_float*) malloc((bin_nmax + BIN_MARGIN) * sizeof(MMD_float));
+    bin_y = (MMD_float*) malloc((bin_nmax + BIN_MARGIN) * sizeof(MMD_float));
+    bin_z = (MMD_float*) malloc((bin_nmax + BIN_MARGIN) * sizeof(MMD_float));
+    advise_huge_pages(bin_atom, (bin_nmax + BIN_MARGIN) * sizeof(int));
+    advise_huge_pages(bin_x, (bin_nmax + BIN_MARGIN) * sizeof(MMD_float));
+    advise_huge_pages(bin_y, (bin_nmax + BIN_MARGIN) * sizeof(MMD_float));
+    advise_huge_pages(bin_z, (bin_nmax + BIN_MARGIN) * sizeof(MMD_float));
   }
 
+  // début de chaque case (somme cumulée des effectifs), puis copie case par
+  // case, répartie entre les threads
   int s = 0;
 
   for(int b = 0; b < mbins; b++) {
-    const int* const loc_bin = &bins[b * atoms_per_bin];
     bin_start[b] = s;
-
-    for(int m = 0; m < bincount[b]; m++) {
-      const int j = loc_bin[m];
-      bin_atom[s] = j;
-      bin_x[s] = x[j * PAD + 0];
-      bin_y[s] = x[j * PAD + 1];
-      bin_z[s] = x[j * PAD + 2];
-      s++;
-    }
+    s += bincount[b];
   }
 
   bin_start[mbins] = s;
 
   // marge : valeurs définies, jamais retenues (bits "valid" à 0)
-  for(int m = s; m < s + 4; m++) {
+  for(int m = s; m < s + BIN_MARGIN; m++) {
     bin_atom[m] = 0;
     bin_x[m] = bin_y[m] = bin_z[m] = 0.0;
+  }
+  }
+
+  #pragma omp barrier
+  #pragma omp for schedule(static)
+  for(int b = 0; b < mbins; b++) {
+    const int* const loc_bin = &bins[b * atoms_per_bin];
+    const int start = bin_start[b];
+
+    for(int m = 0; m < bincount[b]; m++) {
+      const int j = loc_bin[m];
+      bin_atom[start + m] = j;
+      bin_x[start + m] = x[j * PAD + 0];
+      bin_y[start + m] = x[j * PAD + 1];
+      bin_z[start + m] = x[j * PAD + 2];
+    }
   }
 }
 
@@ -296,7 +386,6 @@ void Neighbor::build(Atom &atom)
   binatoms(atom);
   count = 0;
 
-  #pragma omp master
   sort_into_bins(atom);
 
   #pragma omp barrier
@@ -321,18 +410,48 @@ void Neighbor::build(Atom &atom)
 
   while(resize) {
     #pragma omp barrier
-    int new_maxneighs = maxneighs;
-    resize = 0;
+    #pragma omp master
+    {
+      resize = 0;
+      new_maxneighs = maxneighs;
+    }
     #pragma omp barrier
 
     /* Les listes sont rangées bout à bout dans neighbors[] : le début de
-       celle de i dépend de la longueur des précédentes. La boucle s'exécute
-       donc dans l'ordre des atomes, sur le seul thread maître. */
-    #pragma omp master
+       celle de i dépend de la longueur des précédentes. Chaque thread traite
+       une tranche contiguë d'atomes [lo, hi) et range leurs listes bout à
+       bout dans la zone neighbors[lo * maxneighs] à neighbors[hi * maxneighs].
+       À un thread : lo = 0, rien ne change.
+       Pour que les zones de deux threads ne se chevauchent pas, aucune
+       écriture ne doit dépasser maxneighs emplacements par atome. Or
+       append_chunks écrit toujours 8 entiers à partir de neighptr + n : un
+       atome qui finit avec n voisins écrit jusqu'à neighptr[n + 7]. On exige
+       donc n + NEIGH_WRITE_AHEAD <= maxneighs pour chaque atome, sinon tout
+       est refait avec un tableau plus grand (correctif de v13 : avant, une
+       tranche d'atomes à 97-99 voisins pour maxneighs = 100 écrasait en
+       silence le début de la zone du thread suivant). */
     {
-    int offset = 0;
+    const int nthreads = omp_get_num_threads();
+    const int tid = omp_get_thread_num();
+    const int lo = (int)((long) nlocal * tid / nthreads);
+    const int hi = (int)((long) nlocal * (tid + 1) / nthreads);
 
-    for(int i = 0; i < nlocal; i++) {
+    if((long) hi * maxneighs + NEIGH_MARGIN > (long) INT_MAX) {
+      // neighstart[] est en int : au-delà, les débuts de liste débordent
+      fprintf(stderr, "Neighbor::build : trop d'atomes par processus (%d) pour %d voisins par atome\n",
+              nlocal, maxneighs);
+      exit(1);
+    }
+
+    const int region = lo * maxneighs;
+    int offset = region;
+    int my_resize = 0, my_maxneighs = maxneighs;
+#ifdef NEIGHBOR_AVX2
+    std::vector<int> chunk_start(256), chunk_valid(256);
+    int chunk_bin = -1, nchunks = 0;
+#endif
+
+    for(int i = lo; i < hi; i++) {
       int* neighptr = &neighbors[offset];
       neighstart[i] = offset;
 
@@ -365,6 +484,35 @@ void Neighbor::build(Atom &atom)
 
       /* autres cases du stencil, rangée par rangée : les cases d'une rangée
          se suivent, leurs atomes forment un seul intervalle d'emplacements */
+#ifdef NEIGHBOR_AVX2
+      /* découpage des rangées en paquets de 8, refait seulement quand on
+         change de case (les atomes locaux sont triés par case : en moyenne
+         une fois pour 2 ou 3 atomes) */
+      if(ibin != chunk_bin) {
+        chunk_bin = ibin;
+        nchunks = 0;
+
+        for(int r = 0; r < nrows; r++) {
+          const int first = bin_start[ibin + row_first[r]];
+          const int last = bin_start[ibin + row_last[r] + 1];
+
+          for(int s = first; s < last; s += 8) {
+            if(nchunks == (int) chunk_start.size()) {
+              chunk_start.resize(2 * nchunks + 64);
+              chunk_valid.resize(2 * nchunks + 64);
+            }
+
+            chunk_start[nchunks] = s;
+            chunk_valid[nchunks] = last - s >= 8 ? 255 : (1 << (last - s)) - 1;
+            nchunks++;
+          }
+        }
+      }
+
+      if(self_bin_rule)   n = append_chunks<RULE_ALL>(i, n, neighptr, chunk_start.data(), chunk_valid.data(), nchunks, xtmp, ytmp, ztmp);
+      else if(halfneigh)  n = append_chunks<RULE_GREATER>(i, n, neighptr, chunk_start.data(), chunk_valid.data(), nchunks, xtmp, ytmp, ztmp);
+      else                n = append_chunks<RULE_NOT_SELF>(i, n, neighptr, chunk_start.data(), chunk_valid.data(), nchunks, xtmp, ytmp, ztmp);
+#else
       for(int r = 0; r < nrows; r++) {
         const int first = bin_start[ibin + row_first[r]];
         const int last = bin_start[ibin + row_last[r] + 1];
@@ -373,6 +521,7 @@ void Neighbor::build(Atom &atom)
         else if(halfneigh)                n = append_range<RULE_GREATER>(i, n, neighptr, first, last, xtmp, ytmp, ztmp);
         else                              n = append_range<RULE_NOT_SELF>(i, n, neighptr, first, last, xtmp, ytmp, ztmp);
       }
+#endif
 
       numneigh[i] = n;
 
@@ -380,23 +529,33 @@ void Neighbor::build(Atom &atom)
          factice : un noyau de force vectorisé peut la parcourir par paquets
          de 4 sans traiter de reliquat. numneigh[i] reste le vrai nombre de
          voisins. La liste suivante commence juste après. */
-      const int npad = (n + 3) & ~3;
+      const int npad = (n + NEIGH_PAD - 1) & ~(NEIGH_PAD - 1);
 
       for(int p = n; p < npad; p++) neighptr[p] = nall;
 
       offset += npad;
 
-      /* neighbors[] est dimensionné pour maxneighs voisins par atome : si un
-         atome en a davantage, tout sera refait avec un tableau plus grand.
-         D'ici là on continue seulement pour connaître le plus grand nombre
-         de voisins, en réécrivant au début du tableau pour ne pas déborder. */
-      if(n >= maxneighs) {
-        resize = 1;
+      /* neighbors[] est dimensionné pour maxneighs voisins par atome, en
+         comptant les écritures en avance de append_chunks (voir plus haut) :
+         sinon, tout sera refait avec un tableau plus grand. D'ici là on
+         continue seulement pour connaître le plus grand nombre de voisins,
+         en réécrivant au début de la zone du thread. */
+      if(n + NEIGH_WRITE_AHEAD > maxneighs) {
+        my_resize = 1;
 
-        if(n >= new_maxneighs) new_maxneighs = n;
+        if(n + NEIGH_WRITE_AHEAD > my_maxneighs) my_maxneighs = n + NEIGH_WRITE_AHEAD;
       }
 
-      if(resize) offset = 0;
+      if(my_resize) offset = region;
+    }
+
+    if(my_resize) {
+      #pragma omp critical
+      {
+        resize = 1;
+
+        if(my_maxneighs > new_maxneighs) new_maxneighs = my_maxneighs;
+      }
     }
     }
 

@@ -1,0 +1,120 @@
+diff --git a/ref/force_lj.cpp b/ref/force_lj.cpp
+index 2c48e1a..daf5456 100644
+--- a/ref/force_lj.cpp
++++ b/ref/force_lj.cpp
+@@ -109,6 +109,23 @@ void ForceLJ::compute(Atom &atom, Neighbor &neighbor, Comm &comm, int me)
+ 
+   const bool uniform = uniform_parameters();
+ 
++#ifdef LJ_PRUNE
++  {
++    // l'élagage n'existe que dans le noyau AVX2 des demi-listes, à un thread
++    static bool prevenu = false;
++#ifdef LJ_HALFNEIGH_AVX2
++    const bool elagage_possible = neighbor.halfneigh == 1 && threads->omp_num_threads == 1 && uniform;
++#else
++    const bool elagage_possible = false;
++#endif
++
++    if(!elagage_possible && !prevenu) {
++      prevenu = true;
++      if(me == 0) printf("# LJ_PRUNE : elagage inactif dans cette configuration (calcul habituel, sans elagage)\n");
++    }
++  }
++#endif
++
+   if(neighbor.halfneigh) {
+     if(threads->omp_num_threads > 1) {
+       if(evflag) {
+@@ -134,6 +151,8 @@ void ForceLJ::compute(Atom &atom, Neighbor &neighbor, Comm &comm, int me)
+         prune_read = true;
+         if(const char* s = getenv("MINIMD_PRUNE_EVERY")) prune_every = atoi(s);
+         if(const char* s = getenv("MINIMD_PRUNE_DELTA")) prune_delta = atof(s);
++        if(prune_every < 1) prune_every = 1;       // 1 : liste réduite refaite à chaque calcul
++        if(!(prune_delta >= 0.0)) prune_delta = 0.0;
+         if(me == 0) printf("# LJ_PRUNE : elagage tous les %d calculs, marge %g\n", prune_every, prune_delta);
+       }
+ 
+diff --git a/ref/neighbor.cpp b/ref/neighbor.cpp
+index b212858..8bbc99b 100644
+--- a/ref/neighbor.cpp
++++ b/ref/neighbor.cpp
+@@ -32,6 +32,7 @@
+ #include "stdio.h"
+ #include "stdlib.h"
+ #include <vector>
++#include <climits>
+ 
+ #include "neighbor.h"
+ #include "openmp.h"
+@@ -419,14 +420,29 @@ void Neighbor::build(Atom &atom)
+     /* Les listes sont rangées bout à bout dans neighbors[] : le début de
+        celle de i dépend de la longueur des précédentes. Chaque thread traite
+        une tranche contiguë d'atomes [lo, hi) et range leurs listes bout à
+-       bout à partir de neighbors[lo * maxneighs], une zone qui ne peut pas
+-       chevaucher celle du thread suivant (neighbors[] a la place de
+-       maxneighs voisins par atome). À un thread : lo = 0, rien ne change. */
++       bout dans la zone neighbors[lo * maxneighs] à neighbors[hi * maxneighs].
++       À un thread : lo = 0, rien ne change.
++       Pour que les zones de deux threads ne se chevauchent pas, aucune
++       écriture ne doit dépasser maxneighs emplacements par atome. Or
++       append_chunks écrit toujours 8 entiers à partir de neighptr + n : un
++       atome qui finit avec n voisins écrit jusqu'à neighptr[n + 7]. On exige
++       donc n + NEIGH_WRITE_AHEAD <= maxneighs pour chaque atome, sinon tout
++       est refait avec un tableau plus grand (correctif de v13 : avant, une
++       tranche d'atomes à 97-99 voisins pour maxneighs = 100 écrasait en
++       silence le début de la zone du thread suivant). */
+     {
+     const int nthreads = omp_get_num_threads();
+     const int tid = omp_get_thread_num();
+     const int lo = (int)((long) nlocal * tid / nthreads);
+     const int hi = (int)((long) nlocal * (tid + 1) / nthreads);
++
++    if((long) hi * maxneighs + NEIGH_MARGIN > (long) INT_MAX) {
++      // neighstart[] est en int : au-delà, les débuts de liste débordent
++      fprintf(stderr, "Neighbor::build : trop d'atomes par processus (%d) pour %d voisins par atome\n",
++              nlocal, maxneighs);
++      exit(1);
++    }
++
+     const int region = lo * maxneighs;
+     int offset = region;
+     int my_resize = 0, my_maxneighs = maxneighs;
+@@ -519,14 +535,15 @@ void Neighbor::build(Atom &atom)
+ 
+       offset += npad;
+ 
+-      /* neighbors[] est dimensionné pour maxneighs voisins par atome : si un
+-         atome en a davantage, tout sera refait avec un tableau plus grand.
+-         D'ici là on continue seulement pour connaître le plus grand nombre
+-         de voisins, en réécrivant au début du tableau pour ne pas déborder. */
+-      if(n >= maxneighs) {
++      /* neighbors[] est dimensionné pour maxneighs voisins par atome, en
++         comptant les écritures en avance de append_chunks (voir plus haut) :
++         sinon, tout sera refait avec un tableau plus grand. D'ici là on
++         continue seulement pour connaître le plus grand nombre de voisins,
++         en réécrivant au début de la zone du thread. */
++      if(n + NEIGH_WRITE_AHEAD > maxneighs) {
+         my_resize = 1;
+ 
+-        if(n >= my_maxneighs) my_maxneighs = n;
++        if(n + NEIGH_WRITE_AHEAD > my_maxneighs) my_maxneighs = n + NEIGH_WRITE_AHEAD;
+       }
+ 
+       if(my_resize) offset = region;
+diff --git a/ref/neighbor.h b/ref/neighbor.h
+index 5d44b05..2ff2b14 100644
+--- a/ref/neighbor.h
++++ b/ref/neighbor.h
+@@ -42,6 +42,11 @@
+ #define NEIGH_PREFETCH 256
+ #define NEIGH_MARGIN (NEIGH_PREFETCH + 8)
+ 
++// Nombre d'entiers que la construction peut écrire au-delà du nombre de
++// voisins d'un atome (append_chunks écrit par paquets de 8) : une liste doit
++// tenir, avec cette avance, dans les maxneighs emplacements de son atome.
++#define NEIGH_WRITE_AHEAD 8
++
+ class Neighbor
+ {
+   public:

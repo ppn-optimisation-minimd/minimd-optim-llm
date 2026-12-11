@@ -354,12 +354,14 @@ int main(int argc, char** argv)
     neighbor.nbinz = neighbor_size;
   }
 
-  if(neighbor_size < 0 && in.datafile == NULL) {
-    MMD_float neighscale = 5.0 / 6.0;
-    neighbor.nbinx = neighscale * in.nx;
-    neighbor.nbiny = neighscale * in.ny;
-    neighbor.nbinz = neighscale * in.nz;
-  }
+  /* Nombre de cases par défaut (sans -b) : il est fixé après la création de
+     la boîte, pour des cases d'une demi-portée de voisinage (règle de
+     LAMMPS). L'ancien choix, 5/6 de la taille du réseau (83 cases pour
+     -s 100, de 2,02 sigma), faisait tester environ 285 candidats par atome
+     pour 39 retenus ; avec des cases de 1,40 sigma, environ 145. */
+  const bool auto_bins = (neighbor_size < 0 && in.datafile == NULL);
+
+  if(auto_bins) neighbor.nbinx = neighbor.nbiny = neighbor.nbinz = 1;
 
   if(neighbor_size < 0 && in.datafile)
     neighbor.nbinx = -1;
@@ -391,6 +393,18 @@ int main(int argc, char** argv)
     if(in.forcetype == FORCEEAM) atom.mass = force->mass;
   } else {
     create_box(atom, in.nx, in.ny, in.nz, in.rho);
+
+    if(auto_bins) {
+      neighbor.nbinx = (int)(2.0 * atom.box.xprd / neighbor.cutneigh);
+      neighbor.nbiny = (int)(2.0 * atom.box.yprd / neighbor.cutneigh);
+      neighbor.nbinz = (int)(2.0 * atom.box.zprd / neighbor.cutneigh);
+
+      if(neighbor.nbinx < 1) neighbor.nbinx = 1;
+
+      if(neighbor.nbiny < 1) neighbor.nbiny = 1;
+
+      if(neighbor.nbinz < 1) neighbor.nbinz = 1;
+    }
 
     comm.setup(neighbor.cutneigh, atom);
 

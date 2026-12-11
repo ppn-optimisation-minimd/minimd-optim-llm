@@ -39,8 +39,29 @@
 // Marge, en nombre d'entiers, allouée après la fin utile de neighbors[] :
 // la construction écrit par paquets de 4 et le noyau de force AVX2 lit les
 // indices NEIGH_PREFETCH positions en avance pour précharger les atomes.
+#ifndef NEIGH_PREFETCH
+#ifdef LJ_MIXED
+#define NEIGH_PREFETCH 512   // noyau mixte : 8 voisins par paquet, réglé par la mesure (512 ou 1024 équivalents)
+#else
 #define NEIGH_PREFETCH 256
+#endif
+#endif
 #define NEIGH_MARGIN (NEIGH_PREFETCH + 8)
+
+// Nombre d'entiers que la construction peut écrire au-delà du nombre de
+// voisins d'un atome (append_chunks écrit par paquets de 8) : une liste doit
+// tenir, avec cette avance, dans les maxneighs emplacements de son atome.
+#define NEIGH_WRITE_AHEAD 8
+
+// Les listes de voisins sont complétées avec l'atome factice jusqu'à un
+// multiple de NEIGH_PAD : 4 pour le noyau AVX2 en double, 8 pour le noyau en
+// précision mixte (-DLJ_MIXED, 8 voisins en simple précision par paquet).
+// NEIGH_PAD - 1 <= NEIGH_WRITE_AHEAD : le complément tient dans la zone réservée.
+#ifdef LJ_MIXED
+#define NEIGH_PAD 8
+#else
+#define NEIGH_PAD 4
+#endif
 
 class Neighbor
 {
@@ -113,6 +134,9 @@ class Neighbor
     template<int RULE>
     int append_range(int i, int n, int* neighptr, int first, int last,
                      MMD_float xtmp, MMD_float ytmp, MMD_float ztmp) const;
+    template<int RULE>
+    int append_chunks(int i, int n, int* neighptr, const int* chunk_start, const int* chunk_valid,
+                      int nchunks, MMD_float xtmp, MMD_float ytmp, MMD_float ztmp) const;
 
     int mbinx, mbiny, mbinz;
     int mbinxlo, mbinylo, mbinzlo;
@@ -120,6 +144,7 @@ class Neighbor
     MMD_float bininvx, bininvy, bininvz;
 
     int resize;
+    int new_maxneighs;               // plus grand nombre de voisins vu pendant une construction à refaire
 
     MMD_float bindist(int, int, int);   // distance between binx
     int coord2bin(MMD_float, MMD_float, MMD_float);   // mapping atom coord to a bin

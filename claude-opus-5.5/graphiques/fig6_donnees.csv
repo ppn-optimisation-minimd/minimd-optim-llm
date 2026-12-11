@@ -1,0 +1,6 @@
+mesure,origine,origine_plus_v14,indice
+temps de la boucle de force (MAQAO),11.26,8.75,77.70870337477798
+coût statique CQA (cycles par itération),6.5,6.5,100.0
+cycles de ForceLJ::compute (perf),65.0,54.2,83.38461538461539
+erreurs de prédiction de branchement (perf),686.0,442.0,64.43148688046647
+défauts de cache L1 en lecture (perf),93.0,136.0,146.23655913978496
