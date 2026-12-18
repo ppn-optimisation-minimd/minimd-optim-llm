@@ -28,6 +28,7 @@ Cette fiche a été ajoutée après coup ; elle ne fait pas partie de ce que le 
 | `ablation/` : diffs appliqués pour l'étude d'ablation, calcul des gains | LLM |
 | `maqao/` : extraits CSV des rapports ONE-View (v15, v16 et v17t sur 40 pas, origine avec et sans la v14) | MAQAO 2026.1.0 |
 | `graphiques/` : six figures (chaîne des optimisations, gains individuels, boucle de force dans MAQAO), valeurs tracées en CSV, script de génération | LLM |
+| `n60/` : toutes les versions remesurées et reprofilées avec MAQAO sur une seule commande (`-s 100 -n 60`), étude d'ablation comprise, pour le rapport (16 décembre, Open MPI 5.0.10) | LLM (mesures et scripts), MAQAO 2026.1.0 (extraits) |
 
 Les documents citent des fichiers de travail qui ne sont pas publiés : journal, scripts, sessions complètes, autres extraits MAQAO, rapport complet de la vérification.
 
